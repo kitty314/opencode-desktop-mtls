@@ -1,0 +1,962 @@
+"use strict";
+Object.defineProperties(exports, { __esModule: { value: true }, [Symbol.toStringTag]: { value: "Module" } });
+const gui$1 = require("@opencode/plugin/gui");
+const electron = require("electron");
+const effect = require("effect");
+const node_crypto = require("node:crypto");
+const node_path = require("node:path");
+const https = require("node:https");
+const promises = require("node:fs/promises");
+const node_tls = require("node:tls");
+const client = require("@opencode/client");
+const http = require("node:http");
+const node_events = require("node:events");
+const web = require("solid-js/web");
+const solidJs = require("solid-js");
+const fields = { name: effect.Schema.String, url: effect.Schema.String, certPath: effect.Schema.String };
+const id = effect.Schema.Struct({ id: effect.Schema.String });
+const optionalText = effect.Schema.optional(effect.Schema.String);
+const endpoint = effect.Schema.Struct({ url: effect.Schema.String, password: optionalText });
+const records = effect.Schema.Array(effect.Schema.Struct({
+  ...fields,
+  id: effect.Schema.String,
+  ciphertext: optionalText,
+  password: optionalText
+}));
+const Mtls = gui$1.Ipc.define({
+  id: "opencode-desktop-mtls.connections",
+  state: effect.Schema.Struct({
+    servers: effect.Schema.Array(effect.Schema.Struct({
+      ...fields,
+      id: effect.Schema.String,
+      remembered: effect.Schema.Boolean,
+      hasPassword: effect.Schema.Boolean,
+      state: effect.Schema.Literals(["stopped", "starting", "auth", "failed", "ready"]),
+      detail: effect.Schema.String,
+      http: effect.Schema.optional(endpoint)
+    }))
+  }),
+  methods: {
+    pick: { output: effect.Schema.NullOr(effect.Schema.String) },
+    save: {
+      input: effect.Schema.Struct({
+        ...fields,
+        id: optionalText,
+        passphrase: optionalText,
+        password: optionalText
+      }),
+      output: effect.Schema.String
+    },
+    reconnect: { input: effect.Schema.Struct({ id: effect.Schema.String, force: effect.Schema.optional(effect.Schema.Boolean) }), output: endpoint },
+    forget: { input: id },
+    remove: { input: id }
+  }
+});
+class ConnectionError extends Error {
+  constructor(message2, state = "failed") {
+    super(message2);
+    this.state = state;
+  }
+}
+function publicError(error) {
+  return error instanceof ConnectionError ? error : new ConnectionError("连接操作失败，请重试。");
+}
+const CODE = /^[A-Za-z0-9_-]+$/;
+function configuration(id2, input) {
+  const address = input.url.trim();
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new ConnectionError("请输入有效的 HTTPS 服务器地址。");
+  }
+  const match = /(?:^|\/)auth\/connect\/([^/]+)$/.exec(url.pathname);
+  const pairing = match && CODE.test(match[1]) ? match[1] : void 0;
+  if (pairing) {
+    const route = `/auth/connect/${pairing}`;
+    url.pathname = url.pathname.slice(0, -route.length) || "/";
+  }
+  if (!/^https:\/\//i.test(url.href) || url.protocol !== "https:" || url.username || url.password || /[?#\\]/.test(address)) {
+    throw new ConnectionError("服务器地址必须是 HTTPS，可包含路径，但不能包含凭据、查询参数或片段。");
+  }
+  if (!node_path.isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
+    throw new ConnectionError("请选择 .p12 或 .pfx 客户端证书文件。");
+  }
+  return {
+    id: id2,
+    name: input.name.trim() || url.host,
+    url: url.href.replace(/\/+$/, ""),
+    certPath: input.certPath,
+    ...pairing && { pairing: { code: pairing } }
+  };
+}
+class Connections {
+  constructor({ store, vault, open, changed }) {
+    this.store = store;
+    this.records = store.value;
+    this.vault = vault;
+    this.open = open;
+    this.changed = changed;
+    this.sessions = /* @__PURE__ */ new Map();
+    this.pending = /* @__PURE__ */ new Map();
+    this.lifetime = new AbortController();
+  }
+  snapshot() {
+    return this.records.map(({ id: id2, name, url, certPath, ciphertext, password }) => {
+      const session = this.sessions.get(id2);
+      return {
+        id: id2,
+        name,
+        url,
+        certPath,
+        remembered: Boolean(ciphertext),
+        hasPassword: Boolean(session?.credentials?.password ?? password),
+        state: session?.state ?? "stopped",
+        detail: session?.detail ?? "",
+        ...session?.relay && {
+          http: {
+            url: session.relay.url,
+            ...session.credentials?.password && { password: session.credentials.password }
+          }
+        }
+      };
+    });
+  }
+  restore() {
+    return Promise.allSettled(this.records.map(({ id: id2 }) => this.reconnect(id2)));
+  }
+  record(id2) {
+    const record = this.records.find((item) => item.id === id2);
+    if (!record) throw new ConnectionError("此服务器已被删除，请重新打开设置。");
+    return record;
+  }
+  async run(id2, caller, operation) {
+    const signal = caller ? AbortSignal.any([caller, this.lifetime.signal]) : this.lifetime.signal;
+    const job = (this.pending.get(id2) ?? Promise.resolve()).catch(() => {
+    }).then(() => {
+      signal.throwIfAborted();
+      return operation(signal);
+    });
+    this.pending.set(id2, job);
+    try {
+      return await job;
+    } catch (error) {
+      throw publicError(error);
+    } finally {
+      if (this.pending.get(id2) === job) this.pending.delete(id2);
+    }
+  }
+  write(id2, record) {
+    let records2;
+    if (!record) records2 = this.records.filter((item) => item.id !== id2);
+    else if (this.records.some((item) => item.id === id2)) records2 = this.records.map((item) => item.id === id2 ? record : item);
+    else records2 = [...this.records, record];
+    try {
+      this.store.set(records2);
+    } catch {
+      throw new ConnectionError("保存失败，原记录仍保留。请检查存储后重试。");
+    }
+    this.records = records2;
+  }
+  save(input, caller) {
+    const id2 = input.id ?? node_crypto.randomUUID();
+    return this.run(id2, caller, async (signal) => {
+      const previous = input.id === void 0 ? void 0 : this.record(id2);
+      const config = configuration(id2, input);
+      await this.activate(config, previous, input, signal);
+      return id2;
+    });
+  }
+  reconnect(id2, caller, force = false) {
+    return this.run(id2, caller, async (signal) => {
+      const record = this.record(id2);
+      const session = this.sessions.get(id2);
+      if (!session?.relay) {
+        this.sessions.set(id2, { ...session, state: "starting" });
+        this.changed();
+      }
+      try {
+        return await this.activate(configuration(id2, record), record, void 0, signal, force ? void 0 : session?.relay);
+      } catch (error) {
+        if (!this.lifetime.signal.aborted) {
+          const failure = publicError(error);
+          if (!signal.aborted) {
+            this.sessions.set(id2, { ...session, state: session?.relay ? "ready" : failure.state, detail: failure.message });
+          } else if (session) {
+            this.sessions.set(id2, session);
+          } else {
+            this.sessions.delete(id2);
+          }
+          this.changed();
+        }
+        throw error;
+      }
+    });
+  }
+  async activate(config, previous, input, signal, reusable) {
+    const { id: id2 } = config;
+    const old = this.sessions.get(id2);
+    const saved = previous?.ciphertext;
+    const cached = old?.credentials?.passphrase;
+    let passphrase = input?.passphrase;
+    let rotate = false;
+    if (passphrase === void 0 && saved) {
+      const decrypted = await this.vault.decrypt(saved);
+      passphrase = decrypted.result;
+      rotate = decrypted.shouldReEncrypt;
+    }
+    const credentials = {
+      passphrase: passphrase ?? cached ?? "",
+      // The saved password follows the server, not a newly entered URL.
+      password: input?.password ?? (previous?.url === config.url ? old?.credentials?.password ?? previous?.password : void 0)
+    };
+    signal.throwIfAborted();
+    const relay = await this.open(config, credentials, signal, reusable);
+    let unpublished = relay !== old?.relay;
+    const discard = () => {
+      if (unpublished) relay.close();
+      unpublished = false;
+    };
+    signal.addEventListener("abort", discard, { once: true });
+    try {
+      signal.throwIfAborted();
+      let ciphertext;
+      if (saved && input?.passphrase === void 0 && !rotate) ciphertext = saved;
+      else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase);
+      signal.throwIfAborted();
+      const password = credentials.password || void 0;
+      if (input || ciphertext !== previous?.ciphertext || password !== previous?.password) {
+        const { pairing, ...record } = config;
+        this.write(id2, {
+          ...record,
+          ...ciphertext && { ciphertext },
+          ...password && { password }
+        });
+      }
+    } catch (error) {
+      discard();
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", discard);
+    }
+    this.sessions.set(id2, { relay, credentials, state: "ready" });
+    if (relay !== old?.relay) old?.relay?.close();
+    this.changed();
+    return { url: relay.url, ...credentials.password && { password: credentials.password } };
+  }
+  forget(id2, caller) {
+    return this.run(id2, caller, () => {
+      const { ciphertext, ...config } = this.record(id2);
+      if (ciphertext) this.write(id2, config);
+      const session = this.sessions.get(id2);
+      if (session?.credentials) delete session.credentials.passphrase;
+      this.changed();
+    });
+  }
+  remove(id2, caller) {
+    return this.run(id2, caller, () => {
+      this.record(id2);
+      this.write(id2, void 0);
+      this.sessions.get(id2)?.relay?.close();
+      this.sessions.delete(id2);
+      this.changed();
+    });
+  }
+  close() {
+    this.lifetime.abort();
+    for (const session of this.sessions.values()) session.relay?.close();
+    this.sessions.clear();
+  }
+}
+function upstreamPath(target, gate, base) {
+  if (!target.startsWith(gate)) return;
+  const suffix = target.slice(gate.length);
+  if (suffix && suffix[0] !== "/" && suffix[0] !== "?") return;
+  const path = suffix.split("?", 1)[0];
+  const segments = path.replace(/%2e/ig, ".").replace(/%2f|%5c|\\/ig, "/");
+  if (target.includes("#") || segments.startsWith("//") || /(?:^|\/)\.\.?(?:\/|$)/.test(segments)) return;
+  return base + (path ? suffix : "/" + suffix);
+}
+function endToEnd(headers) {
+  const result = { ...headers };
+  for (const name of String(headers.connection ?? "").split(",")) delete result[name.trim().toLowerCase()];
+  for (const name of [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade"
+  ]) delete result[name];
+  return result;
+}
+function reply(response, upstream) {
+  const headers = endToEnd(upstream.headers);
+  headers["referrer-policy"] = "no-referrer";
+  response.writeHead(upstream.statusCode, headers);
+  response.flushHeaders();
+  upstream.on("error", () => response.destroy());
+  upstream.pipe(response);
+}
+function rejectUpgrade(socket, status) {
+  socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r
+Connection: close\r
+Content-Length: 0\r
+\r
+`);
+}
+function switchProtocols(client2, remote, response, clientHead, remoteHead) {
+  const headers = endToEnd(response.headers);
+  let handshake = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
+  for (const [name, values] of Object.entries(headers)) {
+    for (const value of [].concat(values)) handshake += `${name}: ${value}\r
+`;
+  }
+  client2.write(handshake + "\r\n");
+  if (clientHead.length) remote.write(clientHead);
+  if (remoteHead.length) client2.write(remoteHead);
+  remote.on("error", () => client2.destroy());
+  client2.once("close", () => {
+    if (!client2.readableEnded) remote.destroy();
+  });
+  remote.once("close", () => {
+    if (!remote.readableEnded) client2.destroy();
+  });
+  client2.pipe(remote);
+  remote.pipe(client2);
+}
+async function listenRelay(upstream, agent, signal) {
+  const gate = "/" + node_crypto.randomBytes(32).toString("base64url");
+  const base = upstream.pathname.replace(/\/+$/, "");
+  const sockets = /* @__PURE__ */ new Set();
+  const lifetime = new AbortController();
+  function track(socket) {
+    sockets.add(socket);
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => sockets.delete(socket));
+  }
+  function request(input, path, upgrade = false) {
+    const headers = endToEnd(input.headers);
+    delete headers.referer;
+    headers.host = upstream.host;
+    if (upgrade) {
+      headers.connection = "Upgrade";
+      headers.upgrade = "websocket";
+    } else if (input.headers["transfer-encoding"]) {
+      headers["transfer-encoding"] = input.headers["transfer-encoding"];
+    }
+    return https.request(upstream, { agent, method: input.method, path, headers, signal: lifetime.signal });
+  }
+  const server = http.createServer((input, output) => {
+    const path = upstreamPath(input.url, gate, base);
+    if (!path) {
+      output.writeHead(403).end();
+      return;
+    }
+    const outgoing = request(input, path);
+    outgoing.on("error", () => {
+      if (output.headersSent) output.destroy();
+      else if (!output.destroyed) output.writeHead(502).end();
+    });
+    outgoing.on("response", (response) => reply(output, response));
+    input.on("error", () => outgoing.destroy());
+    output.once("close", () => {
+      if (!output.writableFinished) outgoing.destroy();
+    });
+    input.pipe(outgoing);
+  });
+  server.on("upgrade", (input, client2, head) => {
+    const path = upstreamPath(input.url, gate, base);
+    if (!path) return rejectUpgrade(client2, 403);
+    if (input.method !== "GET" || input.headers.upgrade?.toLowerCase() !== "websocket") {
+      return rejectUpgrade(client2, 400);
+    }
+    const outgoing = request(input, path, true);
+    client2.once("close", () => outgoing.destroy());
+    outgoing.on("error", () => {
+      if (!client2.destroyed && !client2.writableEnded) rejectUpgrade(client2, 502);
+    });
+    outgoing.on("response", (response) => {
+      if (client2.destroyed) {
+        response.destroy();
+        return;
+      }
+      const output = new http.ServerResponse(input);
+      output.shouldKeepAlive = false;
+      output.assignSocket(client2);
+      output.once("finish", () => client2.end());
+      reply(output, response);
+    });
+    outgoing.on("upgrade", (response, remote, remoteHead) => {
+      if (client2.destroyed || response.headers.upgrade?.toLowerCase() !== "websocket") {
+        remote.destroy();
+        if (!client2.destroyed) rejectUpgrade(client2, 502);
+        return;
+      }
+      track(remote);
+      switchProtocols(client2, remote, response, head, remoteHead);
+    });
+    outgoing.end();
+  });
+  server.on("connection", track);
+  const close = () => {
+    lifetime.abort();
+    server.close();
+    for (const socket of sockets) socket.destroy();
+  };
+  try {
+    signal.throwIfAborted();
+    const ready = node_events.once(server, "listening", { signal });
+    server.listen({ host: "127.0.0.1", port: 0, signal: lifetime.signal });
+    await ready;
+    return { url: `http://127.0.0.1:${server.address().port}${gate}`, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+async function certificate(path, passphrase, signal) {
+  let pfx;
+  try {
+    if (!(await promises.stat(path)).isFile()) throw new Error();
+    pfx = await promises.readFile(path, { signal });
+  } catch {
+    throw new ConnectionError("证书文件不可读取，请检查路径和访问权限。");
+  }
+  try {
+    node_tls.createSecureContext({ pfx, passphrase });
+    return pfx;
+  } catch {
+    pfx.fill(0);
+    throw new ConnectionError("无法打开 PKCS#12 文件，请检查证书并输入正确的证书口令。", "auth");
+  }
+}
+function transport(agent, onStatus) {
+  return async (url, init) => {
+    const request = https.request(url, {
+      agent,
+      method: init.method,
+      headers: Object.fromEntries(init.headers),
+      signal: init.signal
+    });
+    try {
+      const response = await new Promise((resolve, reject) => {
+        request.on("error", reject);
+        request.once("response", resolve);
+        request.end();
+      });
+      onStatus?.(response.statusCode);
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response) {
+        size += chunk.length;
+        if (size > 1024 * 1024) throw new Error("oversized response");
+        chunks.push(chunk);
+      }
+      return new Response(Buffer.concat(chunks), {
+        status: response.statusCode,
+        headers: { "content-type": response.headers["content-type"] ?? "" }
+      });
+    } finally {
+      request.destroy();
+    }
+  };
+}
+async function redeem(upstream, code, agent, signal) {
+  try {
+    const session = await client.OpenCode.make({ baseUrl: upstream.href, fetch: transport(agent) }).server.connect({ code }, { signal: AbortSignal.any([signal, AbortSignal.timeout(5e3)]) });
+    return session.token;
+  } catch (error) {
+    if (client.isUnauthorizedError(error)) {
+      throw new ConnectionError("配对链接已过期或已被使用。", "auth");
+    }
+    throw new ConnectionError("无法访问配对链接，请检查网络和证书后重试。");
+  }
+}
+async function probe(upstream, agent, authorization, signal) {
+  let status;
+  const api = client.OpenCode.make({
+    baseUrl: upstream.href,
+    headers: authorization ? { authorization } : void 0,
+    fetch: transport(agent, (code) => {
+      status = code;
+    })
+  });
+  try {
+    const info = await api.server.info({ signal: AbortSignal.any([signal, AbortSignal.timeout(15e3)]) });
+    if (typeof info?.version !== "string" || !info.version) throw new Error("missing server version");
+  } catch {
+    if (status === 401 || status === 403) {
+      throw new ConnectionError("远程服务器拒绝认证，请检查 OpenCode 密码及证书权限。", "auth");
+    }
+    if (status === 200) throw new ConnectionError("未收到有效的 OpenCode V2 服务器信息，请检查地址和路径前缀。");
+    if (status) throw new ConnectionError(`连接测试返回 HTTP ${status}，请检查服务器地址及路径前缀。`);
+    throw new ConnectionError("HTTPS 连接测试失败，请检查网络、代理、证书信任和主机名后重试。");
+  }
+}
+async function openRelay(config, credentials, signal, current) {
+  const upstream = new URL(config.url);
+  const { passphrase } = credentials;
+  const pfx = await certificate(config.certPath, passphrase, signal);
+  let agent, listener;
+  const close = () => {
+    listener?.close();
+    agent?.destroy();
+    pfx.fill(0);
+  };
+  try {
+    agent = new https.Agent({
+      pfx,
+      passphrase,
+      ca: https.globalAgent.options.ca,
+      rejectUnauthorized: true,
+      keepAlive: true,
+      proxyEnv: process.env
+    });
+    if (config.pairing) {
+      credentials.password = await redeem(upstream, config.pairing.code, agent, signal);
+      signal.throwIfAborted();
+    }
+    const authorization = credentials.password ? "Basic " + Buffer.from(`opencode:${credentials.password}`).toString("base64") : void 0;
+    await probe(upstream, agent, authorization, signal);
+    if (current?.usesCertificate(pfx)) {
+      close();
+      return current;
+    }
+    listener = await listenRelay(upstream, agent, signal);
+    return { url: listener.url, close, usesCertificate: (bytes) => pfx.equals(bytes) };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+const linuxKeyrings = /* @__PURE__ */ new Set(["gnome_libsecret", "kwallet", "kwallet5", "kwallet6"]);
+function passphraseVault(storage, platform) {
+  async function available() {
+    try {
+      if (platform === "linux") {
+        return storage.isEncryptionAvailable() && linuxKeyrings.has(storage.getSelectedStorageBackend());
+      }
+      return (platform === "darwin" || platform === "win32") && await storage.isAsyncEncryptionAvailable();
+    } catch {
+      return false;
+    }
+  }
+  return {
+    available,
+    async encrypt(passphrase) {
+      try {
+        if (await available()) {
+          const bytes = platform === "linux" ? storage.encryptString(passphrase) : await storage.encryptStringAsync(passphrase);
+          if (Buffer.isBuffer(bytes) && bytes.length) return bytes.toString("base64");
+        }
+      } catch {
+      }
+      throw new ConnectionError("无法安全地记住证书口令。请检查系统密钥库后重试。");
+    },
+    async decrypt(ciphertext) {
+      try {
+        if (await available()) {
+          const bytes = Buffer.from(ciphertext, "base64");
+          if (bytes.length && bytes.toString("base64") === ciphertext) {
+            const value = platform === "linux" ? { result: storage.decryptString(bytes), shouldReEncrypt: false } : await storage.decryptStringAsync(bytes);
+            if (!value.isTemporarilyUnavailable && typeof value.result === "string") return value;
+          }
+        }
+      } catch {
+      }
+      throw new ConnectionError("无法解锁已记住的证书口令。请重试或重新输入；原密文仍保留。", "auth");
+    }
+  };
+}
+function main(ctx) {
+  const vault = passphraseVault(electron.safeStorage, process.platform);
+  const connections = new Connections({
+    store: ctx.storage.store("servers", { schema: records, initial: [] }),
+    vault,
+    open: openRelay,
+    changed: () => provider.changed()
+  });
+  const provider = ctx.provide(Mtls, {
+    state: () => ({ servers: connections.snapshot() }),
+    async pick(_, caller) {
+      const parent = ctx.windows.get(caller.window);
+      if (!parent) return null;
+      const result = await electron.dialog.showOpenDialog(parent, {
+        title: "选择 mTLS 客户端证书",
+        properties: ["openFile"],
+        filters: [{ name: "PKCS#12", extensions: ["p12", "pfx"] }]
+      });
+      return result.canceled ? null : result.filePaths[0] ?? null;
+    },
+    save: (input, caller) => connections.save(input, caller.signal),
+    reconnect: ({ id: id2, force }, caller) => connections.reconnect(id2, caller.signal, force),
+    forget: ({ id: id2 }, caller) => connections.forget(id2, caller.signal),
+    remove: ({ id: id2 }, caller) => connections.remove(id2, caller.signal)
+  });
+  ctx.onCleanup(() => connections.close());
+  void connections.restore();
+}
+var _tmpl$ = /* @__PURE__ */ web.template(`<div style=display:grid;gap:12px><div></div><div style=display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:13px><span style=color:var(--text-weak)>`), _tmpl$2 = /* @__PURE__ */ web.template(`<p style=margin:0;color:var(--text-weak)>在服务器所在电脑上运行 opencode service get password 即可查看。`), _tmpl$3 = /* @__PURE__ */ web.template(`<p role=alert>`);
+function message(error) {
+  return error instanceof Error ? error.message : "操作失败，请重试。";
+}
+function ConnectionDialog(props) {
+  const ui = props.ctx.ui;
+  const initial = props.item;
+  const [name, setName] = solidJs.createSignal(initial?.name ?? "");
+  const [method, setMethod] = solidJs.createSignal(initial ? "password" : "link");
+  const [link, setLink] = solidJs.createSignal("");
+  const [url, setUrl] = solidJs.createSignal(initial?.url ?? "");
+  const [certPath, setCertPath] = solidJs.createSignal(initial?.certPath ?? "");
+  const [passphrase, setPassphrase] = solidJs.createSignal();
+  const [password, setPassword] = solidJs.createSignal();
+  const remembered = initial?.remembered ?? false;
+  const [busy, setBusy] = solidJs.createSignal(false);
+  const [error, setError] = solidJs.createSignal(props.detail || initial?.detail);
+  const target = () => (method() === "link" ? link() : url()).trim();
+  const controller = new AbortController();
+  const options = {
+    signal: controller.signal
+  };
+  solidJs.onCleanup(() => {
+    controller.abort();
+    props.finish(false);
+  });
+  async function pick() {
+    setBusy(true);
+    try {
+      const path = await props.api.pick(options);
+      if (path) {
+        setCertPath(path);
+        setPassphrase(void 0);
+        setError("");
+      }
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function save() {
+    if (busy() || !certPath()) return;
+    const value = target();
+    if (!value) return;
+    setBusy(true);
+    setError("");
+    try {
+      await props.api.save({
+        ...initial && {
+          id: initial.id
+        },
+        name: name(),
+        url: value,
+        certPath: certPath(),
+        ...passphrase() !== void 0 && {
+          passphrase: passphrase()
+        },
+        ...password() !== void 0 && {
+          password: password()
+        }
+      }, options);
+      props.finish(true);
+      props.dialog.close();
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return web.createComponent(ui.Dialog, {
+    title: initial ? "编辑 mTLS 服务器" : "添加 mTLS 服务器",
+    get footer() {
+      return [web.createComponent(ui.Button, {
+        get onClick() {
+          return props.dialog.close;
+        },
+        children: "取消"
+      }), web.createComponent(ui.Button, {
+        variant: "contrast",
+        get busy() {
+          return busy();
+        },
+        get disabled() {
+          return !certPath() || !target();
+        },
+        onClick: save,
+        children: "保存"
+      })];
+    },
+    get children() {
+      var _el$ = _tmpl$(), _el$2 = _el$.firstChild, _el$3 = _el$2.nextSibling, _el$4 = _el$3.firstChild;
+      web.insert(_el$, web.createComponent(ui.TextInput, {
+        label: "服务器名称（可选）",
+        placeholder: "Localhost",
+        get value() {
+          return name();
+        },
+        onInput: setName,
+        get disabled() {
+          return busy();
+        }
+      }), _el$2);
+      web.insert(_el$, web.createComponent(solidJs.Show, {
+        get when() {
+          return method() === "link";
+        },
+        get fallback() {
+          return [web.createComponent(ui.TextInput, {
+            label: "服务器 URL",
+            type: "url",
+            placeholder: "https://localhost:4096",
+            get value() {
+              return url();
+            },
+            onInput: setUrl,
+            autofocus: true,
+            get disabled() {
+              return busy();
+            }
+          }), web.createComponent(ui.TextInput, {
+            label: "密码（可选）",
+            type: "password",
+            get value() {
+              return password() ?? "";
+            },
+            onInput: setPassword,
+            get placeholder() {
+              return password() === void 0 && initial?.hasPassword && initial.url === url() ? "••••••••" : "密码";
+            },
+            onSubmit: save,
+            get disabled() {
+              return busy();
+            }
+          }), _tmpl$2()];
+        },
+        get children() {
+          return web.createComponent(ui.TextInput, {
+            label: "配对链接",
+            type: "url",
+            placeholder: "https://192.168.1.2:4096/auth/connect/…",
+            get value() {
+              return link();
+            },
+            onInput: setLink,
+            autofocus: true,
+            get disabled() {
+              return busy();
+            },
+            onSubmit: save
+          });
+        }
+      }), _el$2);
+      web.insert(_el$2, web.createComponent(ui.TextInput, {
+        label: "mTLS 客户端证书",
+        get value() {
+          return certPath();
+        },
+        placeholder: ".p12 / .pfx",
+        disabled: true,
+        onInput: () => {
+        }
+      }), null);
+      web.insert(_el$2, web.createComponent(ui.Button, {
+        get disabled() {
+          return busy();
+        },
+        onClick: pick,
+        children: "选择文件…"
+      }), null);
+      web.insert(_el$, web.createComponent(ui.TextInput, {
+        label: "证书口令",
+        type: "password",
+        get value() {
+          return passphrase() ?? "";
+        },
+        onInput: setPassphrase,
+        get placeholder() {
+          return remembered && passphrase() === void 0 ? "••••••••" : "证书口令（可选）";
+        },
+        get disabled() {
+          return busy();
+        }
+      }), _el$3);
+      web.insert(_el$4, () => method() === "link" ? "没有配对链接？" : "有配对链接？");
+      web.insert(_el$3, web.createComponent(ui.Button, {
+        variant: "ghost-muted",
+        size: "small",
+        get disabled() {
+          return busy();
+        },
+        onClick: () => {
+          setMethod(method() === "link" ? "password" : "link");
+          setError("");
+        },
+        get children() {
+          return method() === "link" ? "使用密码" : "使用配对链接";
+        }
+      }), null);
+      web.insert(_el$, web.createComponent(solidJs.Show, {
+        get when() {
+          return error();
+        },
+        children: (text) => (() => {
+          var _el$6 = _tmpl$3();
+          web.insert(_el$6, text);
+          return _el$6;
+        })()
+      }), null);
+      return _el$;
+    }
+  });
+}
+function setup(ctx) {
+  if (ctx.app.platform !== "desktop") return;
+  const api = ctx.main(Mtls);
+  const ui = ctx.ui;
+  const item = (id2) => api.state()?.servers.find((entry) => entry.id === id2);
+  const notify = (error) => ctx.toast.show({
+    variant: "error",
+    title: message(error)
+  });
+  function edit(id2, detail) {
+    const current = id2 ? item(id2) : void 0;
+    if (id2 && !current) return Promise.resolve(false);
+    return new Promise((finish) => ctx.dialogs.open((dialog) => web.createComponent(ConnectionDialog, {
+      ctx,
+      api,
+      get item() {
+        return current && {
+          ...current
+        };
+      },
+      detail,
+      dialog,
+      finish
+    })));
+  }
+  async function retry(id2) {
+    try {
+      await api.reconnect({
+        id: id2,
+        force: true
+      }, {
+        signal: ctx.signal
+      });
+      return true;
+    } catch (error) {
+      return !ctx.signal.aborted && edit(id2, message(error));
+    }
+  }
+  function row(id2, host) {
+    const current = () => item(id2);
+    const health = () => host.health();
+    const detail = () => {
+      if (current()?.detail) return current().detail;
+      if (current()?.state === "starting") return "正在测试 mTLS 连接…";
+      if (health()?.incompatible) return "远程 OpenCode 版本不兼容。";
+      if (health()?.healthy === false && !health().checking) return "健康检查未通过，可重试或编辑连接。";
+      return current()?.url;
+    };
+    return web.createComponent(ui.SettingsRow, {
+      get title() {
+        return current()?.name;
+      },
+      get description() {
+        return detail();
+      },
+      get children() {
+        return [web.createComponent(host.Indicator, {
+          get health() {
+            return health();
+          },
+          get connecting() {
+            return current()?.state === "starting";
+          },
+          get auth() {
+            return current()?.state === "auth";
+          }
+        }), web.createComponent(ui.Menu, {
+          label: "mTLS 服务器操作",
+          get items() {
+            return [{
+              label: "重试连接",
+              onSelect: () => void retry(id2)
+            }, {
+              label: "编辑连接",
+              onSelect: () => void edit(id2)
+            }, {
+              label: "忘记证书口令",
+              disabled: !current()?.remembered,
+              onSelect: () => void api.forget({
+                id: id2
+              }).catch(notify)
+            }, {
+              label: "删除服务器",
+              onSelect: () => void host.remove().catch(notify)
+            }];
+          }
+        })];
+      }
+    });
+  }
+  ctx.add(gui$1.Server, () => {
+    const state = api.state();
+    return {
+      ready: state !== void 0,
+      entries: (state?.servers ?? []).map(({
+        id: id2,
+        name,
+        state: state2,
+        http: http2
+      }) => ({
+        id: id2,
+        name,
+        state: state2,
+        http: http2,
+        label: "mTLS",
+        reconnect: (signal) => api.reconnect({
+          id: id2
+        }, {
+          signal
+        }),
+        connect: () => item(id2)?.state === "auth" ? edit(id2) : retry(id2),
+        remove: () => api.remove({
+          id: id2
+        }),
+        row: (host) => row(id2, host),
+        cover: () => web.createComponent(ui.SettingsRow, {
+          get title() {
+            return item(id2)?.name;
+          },
+          get description() {
+            return item(id2)?.detail || "正在连接 mTLS 服务器…";
+          },
+          get children() {
+            return web.createComponent(ui.Button, {
+              get disabled() {
+                return item(id2)?.state === "starting";
+              },
+              onClick: () => void retry(id2),
+              children: "重试连接"
+            });
+          }
+        })
+      }))
+    };
+  });
+  ctx.add(gui$1.MenuItem, {
+    menu: "server.add",
+    id: "add",
+    title: "mTLS 服务器",
+    run: () => void edit()
+  });
+}
+const gui = gui$1.Plugin.define({
+  setup,
+  main
+});
+exports.default = gui;

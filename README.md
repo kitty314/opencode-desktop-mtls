@@ -1,0 +1,44 @@
+# OpenCode Desktop mTLS
+
+用 `.p12` / `.pfx` 客户端证书连接受 mTLS 保护的远程 OpenCode Server。面向 **OpenCode Desktop V2（v2.4.4 GUI 插件 API）**；会话、流式输出、终端和健康检查仍由 Desktop 提供。
+
+## 加载与使用
+
+仓库包含可直接加载的 `dist/gui-experimental.cjs`。在桌面端全局 `~/.config/opencode/opencode.json(c)` 的 `plugins` 中加入**本项目目录**的绝对文件 URL，保留原有插件。例如：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["file:///home/me/plugins/opencode-desktop-mtls"]
+}
+```
+
+Windows 的路径形式为 `file:///C:/plugins/opencode-desktop-mtls`。
+
+1. 打开 **设置 → 服务器 → 添加服务器 → mTLS 服务器**。
+2. 默认是「配对链接」模式，粘贴 `opencode pair` 生成的 `/auth/connect/<code>` 链接；需要密码时点击「使用密码」切换到「服务器 URL」模式，输入 HTTPS 地址（可含 `/opencode` 等网关前缀）。选择包含客户端证书和私钥的 PKCS#12 文件；无需导入系统证书库。配对链接会先兑换一次性访问令牌，不会把链接本身当作 API 路径。
+3. 证书有解密口令时填写「证书口令」；远端要求 OpenCode 认证时另填「OpenCode 密码」。使用配对链接时无需填写密码，令牌会随服务器记录保存并在重启后恢复。点击 **保存**。
+4. 在服务器条目的操作菜单中可以重试、编辑、忘记证书口令或删除。编辑失败不会替换正在使用的连接。
+
+## 凭据与网络
+
+- 保存服务器 ID、显示名称、远端地址、证书文件路径和 OpenCode 密码。**OpenCode 密码与官方 HTTP 连接的 server password 一样是明文持久化**：桌面端写入 `<userData>/drafts.sqlite` 的 `state` 表（`plugin.<插件 id>` 命名空间）中的 JSON，不经过 `safeStorage`。证书口令始终经 Electron `safeStorage` 加密为 Base64 密文后写入同一记录；系统密钥库不可用时直接报错，不降级为仅本次使用。
+- 编辑表单不回填明文。已保存的证书口令和 OpenCode 密码用点号占位显示；不改动则沿用已保存值，输入新值会替换，显式清空会删除已保存值。选择「忘记证书口令」会删除证书口令密文。
+- macOS / Windows 使用异步系统密钥接口；Linux 仅在确认可用的 libsecret 或 KWallet 后端上保存。密钥库锁定或密文损坏时可以重试或重新输入，原密文保留。忘记不打断已建立的连接，下次重开加密证书时需要输入口令。
+- OpenCode 密码随服务器记录明文保存，重启后通过运行时端点交给 Desktop 自动恢复；编辑时留空沿用已保存密码，输入新密码替换。配对 token 同样按密码保存，一次性配对码本身不落库。
+- 主进程只监听 `127.0.0.1` 的临时端口。HTTP 和 WebSocket 都校验随机路径凭据，只向配置的 HTTPS 上游转发。插件不保存本机 URL，转发时移除凭据前缀和 `Referer`。本机 URL 本身是临时凭据，宿主诊断信息中的该 URL 也应按凭据处理。
+- 代理只负责 mTLS 和透传，不添加、不校验 OpenCode 密码。Desktop 用端点密码为 HTTP/SSE 请求发送 Basic；终端 WebSocket 只使用服务器签发的票据。
+- 使用主进程 Node 的 CA 信任配置并校验服务端主机名。企业私有 CA 需要已受主进程信任。`https.Agent` 使用主进程的 `HTTPS_PROXY` / `NO_PROXY`，通过 CONNECT 传输 TLS；不读取 PAC。插件禁用或成功替换配置时会关闭对应监听、活动流和 Agent。
+
+## 开发与无界面验证
+
+从源码重建使用官方 `@opencode/plugin/gui/vite` 预设：
+
+```sh
+bun install --frozen-lockfile
+bun run build
+```
+
+测试位于 `tests/`。在已有构建依赖的环境中运行 `bun test tests`，或用支持 `https.Agent({ proxyEnv })` 的 Node（例如 Node 24.5+）运行 `npm test`。测试加载实际构建入口、检查 IPC 和连接状态，并使用仅监听回环的 mTLS 网关、WebSocket 和 CONNECT 代理；不需要 Desktop、图形界面或远端账号。
+
+传输测试优先使用 `MTLS_TEST_PKI_DIR` 指定的临时测试证书；未指定时使用已有的 `openssl` 命令生成，用完删除。若两者都没有，仅跳过依赖证书的测试组。自备测试目录需含：`ca.pem`、`server.pem`（SAN 包含 `IP:127.0.0.1`）、`server.key`、`client.p12`（口令 `test-only`）；服务端与客户端证书均由该测试 CA 签发。

@@ -1,0 +1,28 @@
+node_modules/
+reference/
+plan.md
+
+# Client certificates and test PKI
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+
+# Package manager and build caches
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+.vite/
+
+# Local logs and environment
+*.log
+.env
+.env.*
+!.env.example
+
+# OS metadata
+.DS_Store
+Thumbs.db
