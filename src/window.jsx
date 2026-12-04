@@ -158,7 +158,7 @@ export function setup(ctx) {
         <ui.Menu label="mTLS 服务器操作" items={[
           { label: "重试连接", onSelect: () => void retry(id) },
           { label: "编辑连接", onSelect: () => void edit(id) },
-          { label: "忘记证书口令", disabled: !current()?.remembered,
+          { label: "清除证书口令", disabled: !current()?.remembered,
             onSelect: () => void api.forget({ id }).catch(notify) },
           { label: "删除服务器", onSelect: () => void host.remove().catch(notify) },
         ]} />
@@ -184,5 +184,5 @@ export function setup(ctx) {
       })),
     }
   })
-  ctx.add(MenuItem, { menu: "server.add", id: "add", title: "mTLS 服务器", run: () => void edit() })
+  ctx.add(MenuItem, { menu: "server.add", id: "add", title: "添加 mTLS 服务器", run: () => void edit() })
 }

@@ -889,7 +889,7 @@ function setup(ctx) {
               label: "编辑连接",
               onSelect: () => void edit(id2)
             }, {
-              label: "忘记证书口令",
+              label: "清除证书口令",
               disabled: !current()?.remembered,
               onSelect: () => void api.forget({
                 id: id2
@@ -951,7 +951,7 @@ function setup(ctx) {
   ctx.add(gui$1.MenuItem, {
     menu: "server.add",
     id: "add",
-    title: "mTLS 服务器",
+    title: "添加 mTLS 服务器",
     run: () => void edit()
   });
 }
