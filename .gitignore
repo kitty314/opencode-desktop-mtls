@@ -1,6 +1,5 @@
 node_modules/
 reference/
-plan.md
 
 # Client certificates and test PKI
 *.p12
