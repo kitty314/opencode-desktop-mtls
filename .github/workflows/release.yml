@@ -1,0 +1,38 @@
+name: 构建并发布插件
+
+# 推送标签时触发（例如 v0.1.0）。
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  release:
+    # 删除标签时不发布，同一标签的发布串行执行。
+    if: ${{ !github.event.deleted }}
+    concurrency: release-${{ github.ref }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+
+      # 按锁文件安装依赖，从标签对应的源码重新构建。
+      - name: 构建插件
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      # 按 package.json 中的 files 配置打包，保留插件入口。
+      - name: 打包插件
+        run: bun pm pack --filename opencode-desktop-mtls.tgz
+
+      # 使用 GitHub 内置令牌发布到当前标签的 Release。
+      - name: 发布到 GitHub
+        uses: softprops/action-gh-release@v3
+        with:
+          files: opencode-desktop-mtls.tgz
+          fail_on_unmatched_files: true
