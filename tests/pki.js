@@ -1,36 +1,66 @@
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 const supplied = process.env.MTLS_TEST_PKI_DIR
-export const needsPki = !supplied && spawnSync("openssl", ["version"], { stdio: "ignore" }).status !== 0
+const hasOpenssl = spawnSync("openssl", ["version"], { stdio: "ignore" }).status === 0
+export const needsPki = !supplied && !hasOpenssl
 
 // Nothing is imported into the system trust store. All generated keys live in
 // one private temporary directory; alternatively use an existing *test* PKI.
 export function testPki() {
-  const dir = supplied || mkdtempSync(join(tmpdir(), "opencode-mtls-"))
-  const clean = () => { if (!supplied) rmSync(dir, { recursive: true, force: true }) }
-  const openssl = (...args) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" })
+  const dir = supplied ? resolve(supplied) : mkdtempSync(join(tmpdir(), "opencode-mtls-"))
+  // A second CA is only used to prove that a CA carried by the client PFX is
+  // not trusted for the server. It does not touch the supplied PKI directory.
+  const extraDir = hasOpenssl ? (supplied ? mkdtempSync(join(tmpdir(), "opencode-mtls-extra-")) : dir) : undefined
+  const clean = () => {
+    if (!supplied) rmSync(dir, { recursive: true, force: true })
+    else if (extraDir) rmSync(extraDir, { recursive: true, force: true })
+  }
+  const openssl = (cwd, ...args) => execFileSync("openssl", args, { cwd, stdio: "pipe" })
   try {
     if (!supplied) {
-      openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test Root",
+      openssl(dir, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test Root",
         "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
       for (const role of ["server", "client"]) {
-        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${role}`,
+        openssl(dir, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${role}`,
           "-keyout", `${role}.key`, "-out", `${role}.csr`)
         const ext = `basicConstraints=CA:FALSE\nextendedKeyUsage=${role}Auth\n` +
           (role === "server" ? "subjectAltName=IP:127.0.0.1\n" : "")
         writeFileSync(join(dir, "leaf.ext"), ext)
-        openssl("x509", "-req", "-in", `${role}.csr`, "-CA", "ca.pem", "-CAkey", "ca.key",
+        openssl(dir, "x509", "-req", "-in", `${role}.csr`, "-CA", "ca.pem", "-CAkey", "ca.key",
           "-CAcreateserial", "-days", "2", "-extfile", "leaf.ext", "-out", `${role}.pem`)
       }
-      openssl("pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem", "-passout", "pass:test-only",
+      openssl(dir, "pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem", "-passout", "pass:test-only",
         "-out", "client.p12")
+    }
+    const path = join(dir, "client.p12")
+    let extra
+    if (extraDir) {
+      openssl(extraDir, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test Extra Root",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "extra-ca.key", "-out", "extra-ca.pem")
+      openssl(extraDir, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=extra-server",
+        "-keyout", "extra-server.key", "-out", "extra-server.csr")
+      writeFileSync(join(extraDir, "extra.ext"),
+        "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n")
+      openssl(extraDir, "x509", "-req", "-in", "extra-server.csr", "-CA", "extra-ca.pem", "-CAkey", "extra-ca.key",
+        "-CAcreateserial", "-days", "2", "-extfile", "extra.ext", "-out", "extra-server.pem")
+      const keyArgs = supplied ? [] : ["-inkey", "client.key"]
+      if (supplied) {
+        openssl(extraDir, "pkcs12", "-in", path, "-passin", "pass:test-only", "-nodes", "-out", "client.pem")
+      }
+      openssl(extraDir, "pkcs12", "-export", ...keyArgs, "-in", "client.pem", "-certfile", "extra-ca.pem",
+        "-passout", "pass:test-only", "-out", "client-with-extra.p12")
+      extra = {
+        path: join(extraDir, "client-with-extra.p12"),
+        key: readFileSync(join(extraDir, "extra-server.key")),
+        cert: readFileSync(join(extraDir, "extra-server.pem")),
+      }
     }
     return {
       ca: readFileSync(join(dir, "ca.pem")), key: readFileSync(join(dir, "server.key")),
-      cert: readFileSync(join(dir, "server.pem")), path: join(dir, "client.p12"), clean,
+      cert: readFileSync(join(dir, "server.pem")), path, extra, clean,
     }
   } catch (error) {
     clean()

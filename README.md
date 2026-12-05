@@ -28,7 +28,7 @@ Windows 的路径形式为 `file:///C:/plugins/opencode-desktop-mtls`。
 - OpenCode 密码随服务器记录明文保存，重启后通过运行时端点交给 Desktop 自动恢复；编辑时留空沿用已保存密码，输入新密码替换。配对 token 同样按密码保存，一次性配对码本身不落库。
 - 主进程只监听 `127.0.0.1` 的临时端口。HTTP 和 WebSocket 都校验随机路径凭据，只向配置的 HTTPS 上游转发。插件不保存本机 URL，转发时移除凭据前缀和 `Referer`。本机 URL 本身是临时凭据，宿主诊断信息中的该 URL 也应按凭据处理。
 - 代理只负责 mTLS 和透传，不添加、不校验 OpenCode 密码。Desktop 用端点密码为 HTTP/SSE 请求发送 Basic；终端 WebSocket 只使用服务器签发的票据。
-- 使用主进程 Node 的 CA 信任配置并校验服务端主机名。企业私有 CA 需要已受主进程信任。`https.Agent` 使用主进程的 `HTTPS_PROXY` / `NO_PROXY`，通过 CONNECT 传输 TLS；不读取 PAC。插件禁用或成功替换配置时会关闭对应监听、活动流和 Agent。
+- 使用主进程 Node 的 CA 信任配置并校验服务端主机名；客户端 PFX 只提供私钥和客户端证书链，其中的 CA 不用于验证服务端。企业私有 CA 需要已受主进程信任。`https.Agent` 使用主进程的 `HTTPS_PROXY` / `NO_PROXY`，通过 CONNECT 传输 TLS；不读取 PAC。插件禁用或成功替换配置时会关闭对应监听、活动流和 Agent。
 
 ## 开发与无界面验证
 
@@ -39,6 +39,6 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-测试位于 `tests/`。在已有构建依赖的环境中运行 `bun test tests`，或用支持 `https.Agent({ proxyEnv })` 的 Node（例如 Node 24.5+）运行 `npm test`。测试加载实际构建入口、检查 IPC 和连接状态，并使用仅监听回环的 mTLS 网关、WebSocket 和 CONNECT 代理；不需要 Desktop、图形界面或远端账号。
+测试位于 `tests/`。在已有构建依赖的环境中，使用 Node 24.22+（24.x）运行 `npm test`；`crypto.parsePKCS12()` 从 Node 24.22.0 才开始提供。Bun 1.4.5 的 `node:crypto` 尚未导出该函数，因此 `bun test` 不能运行这组测试，Bun 仍可用于安装和构建。测试加载实际构建入口、检查 IPC 和连接状态，并使用仅监听回环的 mTLS 网关、WebSocket 和 CONNECT 代理；不需要 Desktop、图形界面或远端账号。
 
-传输测试优先使用 `MTLS_TEST_PKI_DIR` 指定的临时测试证书；未指定时使用已有的 `openssl` 命令生成，用完删除。若两者都没有，仅跳过依赖证书的测试组。自备测试目录需含：`ca.pem`、`server.pem`（SAN 包含 `IP:127.0.0.1`）、`server.key`、`client.p12`（口令 `test-only`）；服务端与客户端证书均由该测试 CA 签发。
+传输测试优先使用 `MTLS_TEST_PKI_DIR` 指定的临时测试证书；未指定时使用已有的 `openssl` 命令生成，用完删除。若两者都没有，仅跳过依赖证书的测试组。含附加 CA 的回归用例需要 `openssl` 生成额外证书；没有时单独跳过该用例。自备测试目录需含：`ca.pem`、`server.pem`（SAN 包含 `IP:127.0.0.1`）、`server.key`、`client.p12`（口令 `test-only`）；服务端与客户端证书均由该测试 CA 签发。

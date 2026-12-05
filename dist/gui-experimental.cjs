@@ -427,8 +427,10 @@ async function certificate(path, passphrase, signal) {
     throw new ConnectionError("证书文件不可读取，请检查路径和访问权限。");
   }
   try {
-    node_tls.createSecureContext({ pfx, passphrase });
-    return pfx;
+    const { privateKey, certificate: certificate2, additionalCertificates } = node_crypto.parsePKCS12(pfx, { passphrase });
+    const key = privateKey.export({ type: "pkcs8", format: "pem" });
+    const cert = [certificate2, ...additionalCertificates].map((item) => item.toString()).join("\n");
+    return { pfx, secureContext: node_tls.createSecureContext({ key, cert }) };
   } catch {
     pfx.fill(0);
     throw new ConnectionError("无法打开 PKCS#12 文件，请检查证书并输入正确的证书口令。", "auth");
@@ -500,7 +502,7 @@ async function probe(upstream, agent, authorization, signal) {
 async function openRelay(config, credentials, signal, current) {
   const upstream = new URL(config.url);
   const { passphrase } = credentials;
-  const pfx = await certificate(config.certPath, passphrase, signal);
+  const { pfx, secureContext } = await certificate(config.certPath, passphrase, signal);
   let agent, listener;
   const close = () => {
     listener?.close();
@@ -509,9 +511,7 @@ async function openRelay(config, credentials, signal, current) {
   };
   try {
     agent = new https.Agent({
-      pfx,
-      passphrase,
-      ca: https.globalAgent.options.ca,
+      secureContext,
       rejectUnauthorized: true,
       keepAlive: true,
       proxyEnv: process.env

@@ -5,6 +5,7 @@ import https from "node:https"
 import net from "node:net"
 import { createHash } from "node:crypto"
 import { once } from "node:events"
+import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import { fileURLToPath } from "node:url"
 import { OpenCode } from "@opencode/client"
 import { createPersistentPtyClient } from "@opencode/client/solid"
@@ -78,7 +79,7 @@ async function terminal(url, earlyFrame = false) {
 }
 
 describe("local gateway requiring a client certificate", { skip: needsPki && "requires OpenSSL or MTLS_TEST_PKI_DIR" }, () => {
-  let pki, gateway, port, config, savedCA
+  let pki, gateway, port, config, savedCAs
   const observed = []
   const sockets = new Set()
   const env = new Map()
@@ -89,9 +90,9 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
   const start = (record = config, creds = credentials) => openRelay(record, creds, new AbortController().signal)
 
   before(async () => {
+    savedCAs = getCACertificates("default")
     pki = testPki()
-    savedCA = https.globalAgent.options.ca
-    https.globalAgent.options.ca = pki.ca
+    setDefaultCACertificates([...savedCAs, pki.ca.toString()])
     for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"]) {
       env.set(key, process.env[key])
       delete process.env[key]
@@ -164,8 +165,7 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-    if (savedCA === undefined) delete https.globalAgent.options.ca
-    else https.globalAgent.options.ca = savedCA
+    setDefaultCACertificates(savedCAs)
     pki?.clean()
   })
 
@@ -335,11 +335,34 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     await assert.rejects(start(config, { ...credentials, password: "" }), /拒绝认证/)
     await assert.rejects(start(config, { ...credentials, password: "wrong" }), /拒绝认证/)
     await assert.rejects(start({ ...config, url: config.url.replace("127.0.0.1", "localhost") }), /HTTPS/)
-    delete https.globalAgent.options.ca
+    setDefaultCACertificates(savedCAs)
     try {
       await assert.rejects(start(), /HTTPS/)
     } finally {
-      https.globalAgent.options.ca = pki.ca
+      setDefaultCACertificates([...savedCAs, pki.ca.toString()])
+    }
+  })
+
+  it("does not trust a CA carried by the client PKCS#12", async (t) => {
+    if (!pki.extra) return t.skip("requires OpenSSL to build the extra CA")
+    const extra = https.createServer({ key: pki.extra.key, cert: pki.extra.cert }, (req, res) => {
+      res.setHeader("content-type", "application/json")
+      res.end(JSON.stringify({ version: "2.4.4" }))
+    })
+    const extraPort = await listen(extra)
+    let relay
+    try {
+      relay = await start({ ...config, certPath: pki.extra.path })
+      relay.close()
+      relay = undefined
+      await assert.rejects(async () => {
+        relay = await start({ ...config, certPath: pki.extra.path, url: `https://127.0.0.1:${extraPort}/tenant` })
+        assert.fail("trusted a CA carried by the client PKCS#12")
+      }, /HTTPS/)
+    } finally {
+      relay?.close()
+      extra.close()
+      extra.closeAllConnections()
     }
   })
 
