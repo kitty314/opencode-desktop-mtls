@@ -36,3 +36,5 @@ jobs:
         with:
           files: opencode-desktop-mtls.tgz
           fail_on_unmatched_files: true
+          # 标签带 -（如 v0.1.0-beta.1）时标记为预发布。
+          prerelease: ${{ contains(github.ref_name, '-') }}
