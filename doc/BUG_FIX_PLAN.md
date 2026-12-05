@@ -4,7 +4,7 @@
 
 | 重要性 | 发现与影响 | AI意见 | 用户意见 |
 |---|---|---|---|
-| 高（有前提） | **客户端 PFX 扩大服务端证书的信任范围。** [TLS 配置](src/relay.js#L99-L106)会让 PFX 附带的 CA 进入服务端信任库。若网络被介入，且对方持有该 CA 签发、匹配目标主机名的证书，请求和远端凭据可能交给错误的上游。 | 按 [README 的信任约定](README.md#L31)，分开装载客户端证书链、私钥和服务端信任根；仅重设 `ca` 不够。用含附加 CA 的 PFX 验证宿主不信任的服务端仍被拒绝。若产品有意信任该 CA，应明确更新约定。 | |
+| 高（有前提） | **客户端 PFX 扩大服务端证书的信任范围。** [TLS 配置](src/relay.js#L99-L106)会让 PFX 附带的 CA 进入服务端信任库。若网络被介入，且对方持有该 CA 签发、匹配目标主机名的证书，请求和远端凭据可能交给错误的上游。 | 按 [README 的信任约定](README.md#L31)，分开装载客户端证书链、私钥和服务端信任根；仅重设 `ca` 不够。用含附加 CA 的 PFX 验证宿主不信任的服务端仍被拒绝。若产品有意信任该 CA，应明确更新约定。 | 删除 `ca: https.globalAgent.options.ca`，使用 `crypto.parsePKCS12()` 拆分传入的文件，`https.Agent` 只传 `key` 和客户端证书链 |
 | 中高（本机端口被复用） | **旧端口可能收到远端凭据。** [插件替换监听](src/connections.js#L167-L170)后，Desktop [已排队的请求](https://github.com/anomalyco/opencode/blob/v2.4.4/packages/app/src/runtime/server/request-queue.ts#L108-L147)仍带有旧 URL 和认证头。若该端口被其他本机进程接手，迟到的请求可能泄露 OpenCode 密码、配对 token 或正文。 | 在宿主撤销或替换端点时，取消属于旧端点的排队请求。尤其不要把旧写请求自动重发给新端点。 | |
 | 中（跨服务器或租户） | **更换上游仍沿用旧服务器身份。** [编辑时保留服务器 ID](src/connections.js#L76-L82)，[Desktop 按此 ID 保留标签页和输入框](https://github.com/anomalyco/opencode/blob/v2.4.4/packages/app/src/runtime/plugin/servers.tsx#L121-L149)。旧标签中的操作可能发往新环境；若项目 ID 相同，还可能沿用原项目的自动批准设置。 | 改名、续证保留 ID；切换到其他服务器或租户时创建新条目，让旧标签和项目授权仍属于原服务器。 | |
 | 中 | **重定向可能把正式请求带出 mTLS 通道。** [转发器透传 `Location`](src/forward.js#L26-L32)。若浏览器跟随跳转，`307/308` 可能将原请求体发往另一地址；跨源跳转通常会移除 `Authorization`。 | API 无需跳转时拒绝带 `Location` 的重定向；必须兼容时，仅将同一上游、同一路径前缀内的目标映射回本机端点。 | |
