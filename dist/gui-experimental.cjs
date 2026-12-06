@@ -196,6 +196,13 @@ class Connections {
   async activate(config, previous, input, signal, reusable) {
     const { id: id2 } = config;
     const old = this.sessions.get(id2);
+    const password = input?.password ?? (previous?.url === config.url ? old?.credentials?.password ?? previous?.password : void 0);
+    if (!config.pairing && /[^\x00-\x7f]/u.test(password ?? "")) {
+      throw new ConnectionError(
+        "当前版本的 Desktop 无法使用含非 ASCII 字符的 OpenCode 密码。请改用 ASCII 密码或配对链接。",
+        "auth"
+      );
+    }
     const saved = previous?.ciphertext;
     const cached = old?.credentials?.passphrase;
     let passphrase = input?.passphrase;
@@ -205,11 +212,7 @@ class Connections {
       passphrase = decrypted.result;
       rotate = decrypted.shouldReEncrypt;
     }
-    const credentials = {
-      passphrase: passphrase ?? cached ?? "",
-      // The saved password follows the server, not a newly entered URL.
-      password: input?.password ?? (previous?.url === config.url ? old?.credentials?.password ?? previous?.password : void 0)
-    };
+    const credentials = { passphrase: passphrase ?? cached ?? "", password };
     signal.throwIfAborted();
     const relay = await this.open(config, credentials, signal, reusable);
     let unpublished = relay !== old?.relay;
@@ -224,13 +227,13 @@ class Connections {
       if (saved && input?.passphrase === void 0 && !rotate) ciphertext = saved;
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase);
       signal.throwIfAborted();
-      const password = credentials.password || void 0;
-      if (input || ciphertext !== previous?.ciphertext || password !== previous?.password) {
+      const finalPassword = credentials.password || void 0;
+      if (input || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         const { pairing, ...record } = config;
         this.write(id2, {
           ...record,
           ...ciphertext && { ciphertext },
-          ...password && { password }
+          ...finalPassword && { password: finalPassword }
         });
       }
     } catch (error) {

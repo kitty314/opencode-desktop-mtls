@@ -115,6 +115,19 @@ export class Connections {
   async activate(config, previous, input, signal, reusable) {
     const { id } = config
     const old = this.sessions.get(id)
+    // The saved password follows the server, not a newly entered URL. A pairing
+    // link replaces it with an ASCII token inside openRelay.
+    const password = input?.password ?? (previous?.url === config.url
+      ? old?.credentials?.password ?? previous?.password
+      : undefined)
+    // Desktop still encodes Basic credentials with btoa (Latin1); only ASCII
+    // matches the UTF-8 credentials the server expects.
+    if (!config.pairing && /[^\x00-\x7f]/u.test(password ?? "")) {
+      throw new ConnectionError(
+        "当前版本的 Desktop 无法使用含非 ASCII 字符的 OpenCode 密码。请改用 ASCII 密码或配对链接。",
+        "auth",
+      )
+    }
     const saved = previous?.ciphertext
     const cached = old?.credentials?.passphrase
     let passphrase = input?.passphrase
@@ -126,13 +139,7 @@ export class Connections {
       passphrase = decrypted.result
       rotate = decrypted.shouldReEncrypt
     }
-    const credentials = {
-      passphrase: passphrase ?? cached ?? "",
-      // The saved password follows the server, not a newly entered URL.
-      password: input?.password ?? (previous?.url === config.url
-        ? old?.credentials?.password ?? previous?.password
-        : undefined),
-    }
+    const credentials = { passphrase: passphrase ?? cached ?? "", password }
     signal.throwIfAborted()
     const relay = await this.open(config, credentials, signal, reusable)
     let unpublished = relay !== old?.relay
@@ -148,14 +155,14 @@ export class Connections {
       if (saved && input?.passphrase === undefined && !rotate) ciphertext = saved
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase)
       signal.throwIfAborted()
-      const password = credentials.password || undefined
-      if (input || ciphertext !== previous?.ciphertext || password !== previous?.password) {
+      const finalPassword = credentials.password || undefined
+      if (input || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         // The pairing code is single-use and only needed for this activation.
         const { pairing, ...record } = config
         this.write(id, {
           ...record,
           ...(ciphertext && { ciphertext }),
-          ...(password && { password }),
+          ...(finalPassword && { password: finalPassword }),
         })
       }
     } catch (error) {

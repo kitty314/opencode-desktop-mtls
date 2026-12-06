@@ -26,6 +26,7 @@ Windows 的路径形式为 `file:///C:/plugins/opencode-desktop-mtls`。
 - 编辑表单不回填明文。已保存的证书口令和 OpenCode 密码用点号占位显示；不改动则沿用已保存值，输入新值会替换，显式清空会删除已保存值。选择「清除证书口令」会删除证书口令密文。
 - macOS / Windows 使用异步系统密钥接口；Linux 仅在确认可用的 libsecret 或 KWallet 后端上保存。密钥库锁定或密文损坏时可以重试或重新输入，原密文保留。清除口令不打断已建立的连接，下次重开加密证书时需要输入口令。
 - OpenCode 密码随服务器记录明文保存，重启后通过运行时端点交给 Desktop 自动恢复；编辑时留空沿用已保存密码，输入新密码替换。配对 token 同样按密码保存，一次性配对码本身不落库。
+- 当前 Desktop 的渲染进程用 `btoa` 生成 Basic 认证头，只能编码 Latin1，而服务端按 UTF-8 校验；因此插件只允许 ASCII OpenCode 密码，包含中文、emoji、`ä` 等非 ASCII 字符的密码会在解锁和连接前被拒绝，避免保存成功后宿主崩溃或认证不匹配。需要这类密码时暂用配对链接；配对 token 是 ASCII，仍可正常保存。限制见 [Issue #46224](https://github.com/anomalyco/opencode/issues/46224)。
 - 主进程只监听 `127.0.0.1` 的临时端口。HTTP 和 WebSocket 都校验随机路径凭据，只向配置的 HTTPS 上游转发。插件不保存本机 URL，转发时移除凭据前缀和 `Referer`。本机 URL 本身是临时凭据，宿主诊断信息中的该 URL 也应按凭据处理。
 - 代理只负责 mTLS 和透传，不添加、不校验 OpenCode 密码。Desktop 用端点密码为 HTTP/SSE 请求发送 Basic；终端 WebSocket 只使用服务器签发的票据。
 - 使用主进程 Node 的 CA 信任配置并校验服务端主机名；客户端 PFX 只提供私钥和客户端证书链，其中的 CA 不用于验证服务端。企业私有 CA 需要已受主进程信任。`https.Agent` 使用主进程的 `HTTPS_PROXY` / `NO_PROXY`，通过 CONNECT 传输 TLS；不读取 PAC。插件禁用或成功替换配置时会关闭对应监听、活动流和 Agent。

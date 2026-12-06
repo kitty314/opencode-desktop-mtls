@@ -146,6 +146,96 @@ test("saving a pairing link persists its server address and session token, never
   assert.deepEqual(await service.reconnect(id), { url: f.relays[0].url, password: "paired token" })
 })
 
+test("rejects non-ASCII OpenCode passwords before unlocking or opening", async () => {
+  const f = fixture()
+  let opens = 0
+  const service = f.start(async (...args) => {
+    opens++
+    return f.open(...args)
+  })
+  for (const password of ["中文", "päss"]) {
+    await assert.rejects(service.save({ ...input, password }), /非 ASCII/)
+  }
+  assert.equal(opens, 0)
+  assert.deepEqual(f.storage.value, [])
+
+  const id = await service.save(input)
+  const endpoint = await service.reconnect(id)
+  opens = 0
+  let decrypts = 0
+  const decrypt = f.vault.decrypt.bind(f.vault)
+  f.vault.decrypt = async (value) => {
+    decrypts++
+    return decrypt(value)
+  }
+  await assert.rejects(service.save({ ...input, id, password: "中文", passphrase: undefined }), /非 ASCII/)
+  assert.equal(opens, 0)
+  assert.equal(decrypts, 0)
+  assert.equal(f.relays[0].closed, false)
+  assert.deepEqual(service.snapshot()[0].http, endpoint)
+})
+
+test("restores a saved non-ASCII password as auth, then accepts an ASCII replacement", async () => {
+  const f = fixture()
+  const ciphertext = await f.vault.encrypt(input.passphrase)
+  f.storage.value = [{
+    id: "saved", name: "团队", url: input.url, certPath: input.certPath,
+    ciphertext, password: "中文",
+  }]
+  let opens = 0
+  let decrypts = 0
+  const decrypt = f.vault.decrypt.bind(f.vault)
+  f.vault.decrypt = async (value) => {
+    decrypts++
+    return decrypt(value)
+  }
+  const service = f.start(async (...args) => {
+    opens++
+    return f.open(...args)
+  })
+  await service.restore()
+  assert.equal(opens, 0)
+  assert.equal(decrypts, 0)
+  const [saved] = service.snapshot()
+  assert.equal(saved.state, "auth")
+  assert.equal(saved.http, undefined)
+  assert.match(saved.detail, /非 ASCII/)
+
+  const savedId = await service.save({
+    ...input, id: "saved",
+    password: "ascii-password",
+    passphrase: undefined,
+  })
+  assert.equal(savedId, "saved")
+  const savedRecord = f.storage.value.find((item) => item.id === savedId)
+  assert.equal(savedRecord.password, "ascii-password")
+  assert.equal(savedRecord.ciphertext, ciphertext)
+  assert.equal(service.snapshot()[0].state, "ready")
+  assert.equal(service.snapshot()[0].http.password, "ascii-password")
+  assert.doesNotMatch(JSON.stringify(savedRecord), /中文/)
+})
+
+test("replaces a saved non-ASCII password with the pairing token", async () => {
+  const f = fixture()
+  const ciphertext = await f.vault.encrypt(input.passphrase)
+  f.storage.value = [{
+    id: "paired", name: "团队", url: input.url, certPath: input.certPath,
+    ciphertext, password: "中文",
+  }]
+  const service = f.start()
+  const id = await service.save({
+    ...input, id: "paired",
+    url: `${input.url}/auth/connect/pair-code`,
+    passphrase: undefined,
+    password: undefined,
+  })
+  const record = f.storage.value.find((item) => item.id === id)
+  assert.equal(record.password, "paired token")
+  assert.doesNotMatch(JSON.stringify(record), /中文/)
+  assert.equal(service.snapshot()[0].http.password, "paired token")
+  assert.equal(service.snapshot()[0].state, "ready")
+})
+
 test("a locked keyring keeps the ciphertext and blocks saving a new passphrase", async () => {
   const f = fixture()
   const first = f.start()
