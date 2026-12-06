@@ -23,17 +23,23 @@ export function testPki() {
     if (!supplied) {
       openssl(dir, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test Root",
         "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
-      for (const role of ["server", "client"]) {
+      openssl(dir, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Test Intermediate",
+        "-keyout", "intermediate.key", "-out", "intermediate.csr")
+      writeFileSync(join(dir, "intermediate.ext"),
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+      openssl(dir, "x509", "-req", "-in", "intermediate.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+        "-CAcreateserial", "-days", "2", "-extfile", "intermediate.ext", "-out", "intermediate.pem")
+      for (const [role, ca, caKey] of [["server", "ca.pem", "ca.key"], ["client", "intermediate.pem", "intermediate.key"]]) {
         openssl(dir, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${role}`,
           "-keyout", `${role}.key`, "-out", `${role}.csr`)
         const ext = `basicConstraints=CA:FALSE\nextendedKeyUsage=${role}Auth\n` +
           (role === "server" ? "subjectAltName=IP:127.0.0.1\n" : "")
         writeFileSync(join(dir, "leaf.ext"), ext)
-        openssl(dir, "x509", "-req", "-in", `${role}.csr`, "-CA", "ca.pem", "-CAkey", "ca.key",
+        openssl(dir, "x509", "-req", "-in", `${role}.csr`, "-CA", ca, "-CAkey", caKey,
           "-CAcreateserial", "-days", "2", "-extfile", "leaf.ext", "-out", `${role}.pem`)
       }
-      openssl(dir, "pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem", "-passout", "pass:test-only",
-        "-out", "client.p12")
+      openssl(dir, "pkcs12", "-export", "-inkey", "client.key", "-in", "client.pem", "-certfile", "intermediate.pem",
+        "-passout", "pass:test-only", "-out", "client.p12")
     }
     const path = join(dir, "client.p12")
     let extra
@@ -46,11 +52,8 @@ export function testPki() {
         "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n")
       openssl(extraDir, "x509", "-req", "-in", "extra-server.csr", "-CA", "extra-ca.pem", "-CAkey", "extra-ca.key",
         "-CAcreateserial", "-days", "2", "-extfile", "extra.ext", "-out", "extra-server.pem")
-      const keyArgs = supplied ? [] : ["-inkey", "client.key"]
-      if (supplied) {
-        openssl(extraDir, "pkcs12", "-in", path, "-passin", "pass:test-only", "-nodes", "-out", "client.pem")
-      }
-      openssl(extraDir, "pkcs12", "-export", ...keyArgs, "-in", "client.pem", "-certfile", "extra-ca.pem",
+      openssl(extraDir, "pkcs12", "-in", path, "-passin", "pass:test-only", "-nodes", "-out", "client.pem")
+      openssl(extraDir, "pkcs12", "-export", "-in", "client.pem", "-certfile", "extra-ca.pem",
         "-passout", "pass:test-only", "-out", "client-with-extra.p12")
       extra = {
         path: join(extraDir, "client-with-extra.p12"),
