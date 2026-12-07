@@ -651,7 +651,6 @@ function ConnectionDialog(props) {
       const path = await props.api.pick(options);
       if (path) {
         setCertPath(path);
-        setPassphrase(void 0);
         setError("");
       }
     } catch (cause) {

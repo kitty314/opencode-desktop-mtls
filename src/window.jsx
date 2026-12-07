@@ -36,10 +36,7 @@ function ConnectionDialog(props) {
     try {
       const path = await props.api.pick(options)
       if (path) {
-        // Keep the remembered passphrase as the default for the new file. A
-        // different passphrase is entered by replacing the field.
         setCertPath(path)
-        setPassphrase(undefined)
         setError("")
       }
     } catch (cause) {
