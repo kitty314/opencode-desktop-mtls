@@ -81,8 +81,7 @@ function ConnectionDialog(props) {
           <ui.TextInput label="服务器 URL" type="url" placeholder="https://localhost:4096"
             value={url()} onInput={setUrl} autofocus disabled={busy()} />
           <ui.TextInput label="密码（可选）" type="password" value={password() ?? ""} onInput={setPassword}
-            placeholder={password() === undefined && initial?.hasPassword && initial.url === url()
-              ? "••••••••" : "密码"}
+            placeholder={password() === undefined && initial?.hasPassword ? "••••••••" : "密码"}
             onSubmit={save} disabled={busy()} />
           <p style={{ margin: "0", color: "var(--text-weak)" }}>
             在服务器所在电脑上运行 opencode service get password 即可查看。

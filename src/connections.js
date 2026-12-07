@@ -98,12 +98,9 @@ export class Connections {
       if (input.id !== undefined && !original) {
         throw new ConnectionError("此服务器已被删除，请重新打开设置。")
       }
-      const existing = this.records.find((item) => item.url === config.url)
-      // Edits reuse the form's own certificate; adding to an existing URL reuses that entry.
-      const previous = input.id === undefined ? existing : original
-      if (input.id === undefined && !input.name.trim() && existing) config.name = existing.name
+      // Adding uses only this form; an edit reuses the entry the dialog came from.
       const replace = original && original.url !== config.url ? original.url : undefined
-      await this.activate(config, previous, input, signal, undefined, replace)
+      await this.activate(config, original, input, signal, undefined, replace)
       return config.url
     })
   }
@@ -140,11 +137,10 @@ export class Connections {
   async activate(config, previous, input, signal, reusable, replace) {
     const id = config.url
     const old = this.sessions.get(id)
-    // The saved password follows the server, not a newly entered URL. A pairing
-    // link replaces it with an ASCII token inside openRelay.
-    const password = input?.password ?? (previous?.url === config.url
-      ? old?.credentials?.password ?? previous?.password
-      : undefined)
+    // Adding an existing URL uses only this form. Edits and reconnects reuse the
+    // previous entry's live password and certificate passphrase.
+    const source = previous ? (replace ? this.sessions.get(replace) : old) : undefined
+    const password = input?.password ?? source?.credentials?.password ?? previous?.password
     // Desktop still encodes Basic credentials with btoa (Latin1); only ASCII
     // matches the UTF-8 credentials the server expects.
     if (!config.pairing && /[^\x00-\x7f]/u.test(password ?? "")) {
@@ -154,9 +150,7 @@ export class Connections {
       )
     }
     const saved = previous?.ciphertext
-    // A replace must unlock the certificate from the form's original entry, not
-    // the target URL's cached passphrase.
-    const cached = (replace ? this.sessions.get(replace) : old)?.credentials?.passphrase
+    const cached = source?.credentials?.passphrase
     let passphrase = input?.passphrase
     let rotate = false
     // A remembered passphrase also applies when the certificate file changes.

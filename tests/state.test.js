@@ -343,12 +343,13 @@ test("a failed edit, encryption, or store write leaves the live relay and origin
   assert.deepEqual(f.storage.value, [])
 })
 
-test("changing upstream never reuses the old remote password", async () => {
+test("changing upstream reuses the old remote password", async () => {
   const f = fixture()
   const service = f.start()
   const id = await service.save({ ...input, url: "https://private.example/one", password: "remote secret" })
-  await assert.rejects(service.save({ ...input, id, url: "https://private.example/two" }), /拒绝认证/)
-  assert.equal(service.snapshot()[0].url, "https://private.example/one")
+  const next = await service.save({ ...input, id, url: "https://private.example/two" })
+  assert.equal(next, "https://private.example/two")
+  assert.equal(service.snapshot()[0].url, "https://private.example/two")
   assert.equal(service.snapshot()[0].http.password, "remote secret")
   assert.equal(f.storage.value[0].password, "remote secret")
 })
@@ -367,7 +368,8 @@ test("changing the URL replaces the original entry and closes its relay", async 
   assert.equal(second, two)
   assert.deepEqual(f.storage.value.map((item) => item.url), [two])
   assert.deepEqual(service.snapshot().map((item) => item.id), [two])
-  assert.equal(service.snapshot()[0].hasPassword, false)
+  assert.equal(f.storage.value[0].password, "remote secret")
+  assert.equal(service.snapshot()[0].hasPassword, true)
   assert.ok(f.relays[0].closed)
   assert.notEqual(service.snapshot()[0].http.url, f.relays[0].url)
 })
@@ -391,13 +393,13 @@ test("a failed URL replacement leaves the original entry and relay intact", asyn
   f.storage.set = write
 })
 
-test("editing to an existing URL keeps one entry and does not inherit its password", async () => {
+test("editing to an existing URL reuses the original password, not the target's", async () => {
   const f = fixture()
   const service = f.start()
   const one = "https://one.example/code"
   const two = "https://two.example/code"
-  await service.save({ ...input, url: one })
-  const second = await service.save({ ...input, url: two, password: "remote secret" })
+  await service.save({ ...input, url: one, password: "one-secret" })
+  const second = await service.save({ ...input, url: two, password: "two-secret" })
   await service.reconnect(second)
   assert.equal(f.storage.value.length, 2)
   const third = await service.save({
@@ -405,11 +407,23 @@ test("editing to an existing URL keeps one entry and does not inherit its passwo
   })
   assert.equal(third, two)
   assert.deepEqual(f.storage.value.map((item) => item.url), [two])
-  assert.equal(f.storage.value[0].password, undefined)
-  assert.equal(service.snapshot()[0].hasPassword, false)
+  assert.equal(f.storage.value[0].password, "one-secret")
+  assert.equal(service.snapshot()[0].hasPassword, true)
   assert.equal(service.snapshot()[0].state, "ready")
   assert.ok(f.relays[0].closed)
   assert.ok(f.relays[1].closed)
+})
+
+test("an explicitly empty password on URL replacement is not reused", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  const id = await service.save({ ...input, url: one, password: "remote secret" })
+  const next = await service.save({ ...input, id, url: two, passphrase: undefined, password: "" })
+  assert.equal(next, two)
+  assert.equal(f.storage.value[0].password, undefined)
+  assert.equal(service.snapshot()[0].hasPassword, false)
 })
 
 test("a concurrent reconnect on the target URL cannot leak the replaced relay", async () => {
@@ -428,20 +442,53 @@ test("a concurrent reconnect on the target URL cannot leak the replaced relay", 
   assert.ok(f.relays.filter((relay) => relay.url !== current).every((relay) => relay.closed))
 })
 
-test("pairing an existing URL updates its token without adding an entry", async () => {
+test("pairing an existing URL overwrites it from the add form", async () => {
   const f = fixture()
   const service = f.start()
   const url = "https://paired.example/tenant"
   await service.save({ ...input, url, name: "团队", password: "old" })
   const id = await service.save({
-    ...input, name: "", url: `${url}/auth/connect/pair-code`, passphrase: undefined, password: "ignored",
+    ...input, name: "", url: `${url}/auth/connect/pair-code`, password: "ignored",
   })
   assert.equal(id, url)
   assert.equal(f.storage.value.length, 1)
   const record = f.storage.value[0]
-  assert.equal(record.name, "团队")
+  assert.equal(record.name, "paired.example")
   assert.equal(record.password, "paired token")
   assert.equal(service.snapshot()[0].id, url)
+})
+
+test("adding an existing URL uses only the submitted form values", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://paired.example/tenant"
+  await service.save({ ...input, url, name: "旧名称", password: "old-secret" })
+  const id = await service.save({ ...input, url, name: "", password: undefined })
+  assert.equal(id, url)
+  assert.equal(f.storage.value.length, 1)
+  const record = f.storage.value[0]
+  assert.equal(record.name, "paired.example")
+  assert.equal(record.password, undefined)
+  assert.equal(service.snapshot()[0].hasPassword, false)
+  assert.equal(service.snapshot()[0].state, "ready")
+})
+
+test("adding an existing URL does not reuse its cached certificate passphrase", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://paired.example/tenant"
+  await service.save({ ...input, url, name: "旧名称", password: "old-secret" })
+  const endpoint = await service.reconnect(url)
+  await assert.rejects(service.save({
+    ...input, url, name: "", passphrase: undefined, password: undefined,
+  }), /证书口令/)
+  assert.equal(f.storage.value.length, 1)
+  assert.equal(f.storage.value[0].name, "旧名称")
+  assert.equal(f.storage.value[0].password, "old-secret")
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0].closed, false)
+  assert.deepEqual(await service.reconnect(url), endpoint)
+  assert.deepEqual(service.snapshot()[0].http, endpoint)
 })
 
 test("failure to persist a rotated key on reconnect preserves the working endpoint and ciphertext", async () => {

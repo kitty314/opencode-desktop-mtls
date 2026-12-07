@@ -171,11 +171,8 @@ class Connections {
       if (input.id !== void 0 && !original) {
         throw new ConnectionError("此服务器已被删除，请重新打开设置。");
       }
-      const existing = this.records.find((item) => item.url === config.url);
-      const previous = input.id === void 0 ? existing : original;
-      if (input.id === void 0 && !input.name.trim() && existing) config.name = existing.name;
       const replace = original && original.url !== config.url ? original.url : void 0;
-      await this.activate(config, previous, input, signal, void 0, replace);
+      await this.activate(config, original, input, signal, void 0, replace);
       return config.url;
     });
   }
@@ -208,7 +205,8 @@ class Connections {
   async activate(config, previous, input, signal, reusable, replace) {
     const id2 = config.url;
     const old = this.sessions.get(id2);
-    const password = input?.password ?? (previous?.url === config.url ? old?.credentials?.password ?? previous?.password : void 0);
+    const source = previous ? replace ? this.sessions.get(replace) : old : void 0;
+    const password = input?.password ?? source?.credentials?.password ?? previous?.password;
     if (!config.pairing && /[^\x00-\x7f]/u.test(password ?? "")) {
       throw new ConnectionError(
         "当前版本的 Desktop 无法使用含非 ASCII 字符的 OpenCode 密码。请改用 ASCII 密码或配对链接。",
@@ -216,7 +214,7 @@ class Connections {
       );
     }
     const saved = previous?.ciphertext;
-    const cached = (replace ? this.sessions.get(replace) : old)?.credentials?.passphrase;
+    const cached = source?.credentials?.passphrase;
     let passphrase = input?.passphrase;
     let rotate = false;
     if (passphrase === void 0 && saved) {
@@ -746,7 +744,7 @@ function ConnectionDialog(props) {
             },
             onInput: setPassword,
             get placeholder() {
-              return password() === void 0 && initial?.hasPassword && initial.url === url() ? "••••••••" : "密码";
+              return password() === void 0 && initial?.hasPassword ? "••••••••" : "密码";
             },
             onSubmit: save,
             get disabled() {
