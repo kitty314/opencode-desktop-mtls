@@ -1,6 +1,6 @@
 {
   "name": "opencode-desktop-mtls",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "description": "Connect OpenCode Desktop V2 to an mTLS-protected server",
   "type": "module",
   "exports": {
