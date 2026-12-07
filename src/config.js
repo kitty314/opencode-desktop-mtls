@@ -14,7 +14,7 @@ export function publicError(error) {
 
 const CODE = /^[A-Za-z0-9_-]+$/
 
-export function configuration(id, input) {
+export function configuration(input) {
   const address = input.url.trim()
   let url
   try {
@@ -38,7 +38,6 @@ export function configuration(id, input) {
     throw new ConnectionError("请选择 .p12 或 .pfx 客户端证书文件。")
   }
   return {
-    id,
     name: input.name.trim() || url.host,
     url: url.href.replace(/\/+$/, ""),
     certPath: input.certPath,

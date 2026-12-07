@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto"
 import { configuration, ConnectionError, publicError } from "./config.js"
 
 // The store is synchronous. All slow work happens before the single write and
@@ -16,10 +15,10 @@ export class Connections {
   }
 
   snapshot() {
-    return this.records.map(({ id, name, url, certPath, ciphertext, password }) => {
-      const session = this.sessions.get(id)
+    return this.records.map(({ name, url, certPath, ciphertext, password }) => {
+      const session = this.sessions.get(url)
       return {
-        id, name, url, certPath, remembered: Boolean(ciphertext),
+        id: url, name, url, certPath, remembered: Boolean(ciphertext),
         hasPassword: Boolean(session?.credentials?.password ?? password),
         state: session?.state ?? "stopped",
         detail: session?.detail ?? "",
@@ -34,37 +33,47 @@ export class Connections {
   }
 
   restore() {
-    return Promise.allSettled(this.records.map(({ id }) => this.reconnect(id)))
+    return Promise.allSettled(this.records.map(({ url }) => this.reconnect(url)))
   }
 
   record(id) {
-    const record = this.records.find((item) => item.id === id)
+    const record = this.records.find((item) => item.url === id)
     if (!record) throw new ConnectionError("此服务器已被删除，请重新打开设置。")
     return record
   }
 
   async run(id, caller, operation) {
+    // A URL replacement touches the original and target entries; hold both queues
+    // so a concurrent reconnect or remove cannot replace a relay this operation is
+    // about to close.
+    const keys = [...new Set([].concat(id))]
     const signal = caller ? AbortSignal.any([caller, this.lifetime.signal]) : this.lifetime.signal
-    const job = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(() => {
+    const job = Promise.allSettled(keys.map((key) => this.pending.get(key))).then(() => {
       signal.throwIfAborted()
       return operation(signal)
     })
-    this.pending.set(id, job)
+    for (const key of keys) this.pending.set(key, job)
     try {
       return await job
     } catch (error) {
       throw publicError(error)
     } finally {
-      if (this.pending.get(id) === job) this.pending.delete(id)
+      for (const key of keys) {
+        if (this.pending.get(key) === job) this.pending.delete(key)
+      }
     }
   }
 
-  write(id, record) {
-    // Use the latest list *after* awaits so simultaneous edits to different IDs survive.
-    let records
-    if (!record) records = this.records.filter((item) => item.id !== id)
-    else if (this.records.some((item) => item.id === id)) records = this.records.map((item) => item.id === id ? record : item)
-    else records = [...this.records, record]
+  write(record, removeUrl) {
+    // Use the latest list *after* awaits so simultaneous edits to different URLs survive.
+    let records = removeUrl
+      ? this.records.filter((item) => item.url !== removeUrl)
+      : this.records
+    if (record) {
+      records = records.some((item) => item.url === record.url)
+        ? records.map((item) => item.url === record.url ? record : item)
+        : [...records, record]
+    }
     try {
       this.store.set(records)
     } catch {
@@ -73,13 +82,29 @@ export class Connections {
     this.records = records
   }
 
-  save(input, caller) {
-    const id = input.id ?? randomUUID()
-    return this.run(id, caller, async (signal) => {
-      const previous = input.id === undefined ? undefined : this.record(id)
-      const config = configuration(id, input)
-      await this.activate(config, previous, input, signal)
-      return id
+  async save(input, caller) {
+    let config
+    try {
+      config = configuration(input)
+    } catch (error) {
+      throw publicError(error)
+    }
+    // The edit dialog's original URL identifies the queues and, when the URL
+    // changes, the entry to replace. It is never persisted as a separate id.
+    return this.run(input.id ? [input.id, config.url] : config.url, caller, async (signal) => {
+      const original = input.id === undefined
+        ? undefined
+        : this.records.find((item) => item.url === input.id)
+      if (input.id !== undefined && !original) {
+        throw new ConnectionError("此服务器已被删除，请重新打开设置。")
+      }
+      const existing = this.records.find((item) => item.url === config.url)
+      // Edits reuse the form's own certificate; adding to an existing URL reuses that entry.
+      const previous = input.id === undefined ? existing : original
+      if (input.id === undefined && !input.name.trim() && existing) config.name = existing.name
+      const replace = original && original.url !== config.url ? original.url : undefined
+      await this.activate(config, previous, input, signal, undefined, replace)
+      return config.url
     })
   }
 
@@ -92,7 +117,7 @@ export class Connections {
         this.changed()
       }
       try {
-        return await this.activate(configuration(id, record), record, undefined, signal, force ? undefined : session?.relay)
+        return await this.activate(configuration(record), record, undefined, signal, force ? undefined : session?.relay)
       } catch (error) {
         if (!this.lifetime.signal.aborted) {
           const failure = publicError(error)
@@ -112,8 +137,8 @@ export class Connections {
     })
   }
 
-  async activate(config, previous, input, signal, reusable) {
-    const { id } = config
+  async activate(config, previous, input, signal, reusable, replace) {
+    const id = config.url
     const old = this.sessions.get(id)
     // The saved password follows the server, not a newly entered URL. A pairing
     // link replaces it with an ASCII token inside openRelay.
@@ -129,7 +154,9 @@ export class Connections {
       )
     }
     const saved = previous?.ciphertext
-    const cached = old?.credentials?.passphrase
+    // A replace must unlock the certificate from the form's original entry, not
+    // the target URL's cached passphrase.
+    const cached = (replace ? this.sessions.get(replace) : old)?.credentials?.passphrase
     let passphrase = input?.passphrase
     let rotate = false
     // A remembered passphrase also applies when the certificate file changes.
@@ -156,14 +183,14 @@ export class Connections {
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase)
       signal.throwIfAborted()
       const finalPassword = credentials.password || undefined
-      if (input || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
+      if (input || replace || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         // The pairing code is single-use and only needed for this activation.
         const { pairing, ...record } = config
-        this.write(id, {
+        this.write({
           ...record,
           ...(ciphertext && { ciphertext }),
           ...(finalPassword && { password: finalPassword }),
-        })
+        }, replace)
       }
     } catch (error) {
       discard()
@@ -173,6 +200,10 @@ export class Connections {
     }
     this.sessions.set(id, { relay, credentials, state: "ready" })
     if (relay !== old?.relay) old?.relay?.close()
+    if (replace) {
+      this.sessions.get(replace)?.relay?.close()
+      this.sessions.delete(replace)
+    }
     this.changed()
     return { url: relay.url, ...(credentials.password && { password: credentials.password }) }
   }
@@ -180,7 +211,7 @@ export class Connections {
   forget(id, caller) {
     return this.run(id, caller, () => {
       const { ciphertext, ...config } = this.record(id)
-      if (ciphertext) this.write(id, config)
+      if (ciphertext) this.write(config)
       const session = this.sessions.get(id)
       if (session?.credentials) delete session.credentials.passphrase
       this.changed()
@@ -190,7 +221,7 @@ export class Connections {
   remove(id, caller) {
     return this.run(id, caller, () => {
       this.record(id)
-      this.write(id, undefined)
+      this.write(undefined, id)
       this.sessions.get(id)?.relay?.close()
       this.sessions.delete(id)
       this.changed()

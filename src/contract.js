@@ -7,7 +7,7 @@ const optionalText = Schema.optional(Schema.String)
 const endpoint = Schema.Struct({ url: Schema.String, password: optionalText })
 
 export const records = Schema.Array(Schema.Struct({
-  ...fields, id: Schema.String, ciphertext: optionalText, password: optionalText,
+  ...fields, ciphertext: optionalText, password: optionalText,
 }))
 
 export const Mtls = Ipc.define({
@@ -23,6 +23,7 @@ export const Mtls = Ipc.define({
     pick: { output: Schema.NullOr(Schema.String) },
     save: {
       input: Schema.Struct({
+        // The URL the edit dialog opened from; the stored identity is always the URL.
         ...fields, id: optionalText, passphrase: optionalText, password: optionalText,
       }),
       output: Schema.String,

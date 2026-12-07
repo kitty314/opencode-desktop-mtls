@@ -3,10 +3,10 @@ Object.defineProperties(exports, { __esModule: { value: true }, [Symbol.toString
 const gui$1 = require("@opencode/plugin/gui");
 const electron = require("electron");
 const effect = require("effect");
-const node_crypto = require("node:crypto");
 const node_path = require("node:path");
 const https = require("node:https");
 const promises = require("node:fs/promises");
+const node_crypto = require("node:crypto");
 const node_tls = require("node:tls");
 const client = require("@opencode/client");
 const http = require("node:http");
@@ -19,7 +19,6 @@ const optionalText = effect.Schema.optional(effect.Schema.String);
 const endpoint = effect.Schema.Struct({ url: effect.Schema.String, password: optionalText });
 const records = effect.Schema.Array(effect.Schema.Struct({
   ...fields,
-  id: effect.Schema.String,
   ciphertext: optionalText,
   password: optionalText
 }));
@@ -40,6 +39,7 @@ const Mtls = gui$1.Ipc.define({
     pick: { output: effect.Schema.NullOr(effect.Schema.String) },
     save: {
       input: effect.Schema.Struct({
+        // The URL the edit dialog opened from; the stored identity is always the URL.
         ...fields,
         id: optionalText,
         passphrase: optionalText,
@@ -62,7 +62,7 @@ function publicError(error) {
   return error instanceof ConnectionError ? error : new ConnectionError("连接操作失败，请重试。");
 }
 const CODE = /^[A-Za-z0-9_-]+$/;
-function configuration(id2, input) {
+function configuration(input) {
   const address = input.url.trim();
   let url;
   try {
@@ -83,7 +83,6 @@ function configuration(id2, input) {
     throw new ConnectionError("请选择 .p12 或 .pfx 客户端证书文件。");
   }
   return {
-    id: id2,
     name: input.name.trim() || url.host,
     url: url.href.replace(/\/+$/, ""),
     certPath: input.certPath,
@@ -102,10 +101,10 @@ class Connections {
     this.lifetime = new AbortController();
   }
   snapshot() {
-    return this.records.map(({ id: id2, name, url, certPath, ciphertext, password }) => {
-      const session = this.sessions.get(id2);
+    return this.records.map(({ name, url, certPath, ciphertext, password }) => {
+      const session = this.sessions.get(url);
       return {
-        id: id2,
+        id: url,
         name,
         url,
         certPath,
@@ -123,34 +122,36 @@ class Connections {
     });
   }
   restore() {
-    return Promise.allSettled(this.records.map(({ id: id2 }) => this.reconnect(id2)));
+    return Promise.allSettled(this.records.map(({ url }) => this.reconnect(url)));
   }
   record(id2) {
-    const record = this.records.find((item) => item.id === id2);
+    const record = this.records.find((item) => item.url === id2);
     if (!record) throw new ConnectionError("此服务器已被删除，请重新打开设置。");
     return record;
   }
   async run(id2, caller, operation) {
+    const keys = [...new Set([].concat(id2))];
     const signal = caller ? AbortSignal.any([caller, this.lifetime.signal]) : this.lifetime.signal;
-    const job = (this.pending.get(id2) ?? Promise.resolve()).catch(() => {
-    }).then(() => {
+    const job = Promise.allSettled(keys.map((key) => this.pending.get(key))).then(() => {
       signal.throwIfAborted();
       return operation(signal);
     });
-    this.pending.set(id2, job);
+    for (const key of keys) this.pending.set(key, job);
     try {
       return await job;
     } catch (error) {
       throw publicError(error);
     } finally {
-      if (this.pending.get(id2) === job) this.pending.delete(id2);
+      for (const key of keys) {
+        if (this.pending.get(key) === job) this.pending.delete(key);
+      }
     }
   }
-  write(id2, record) {
-    let records2;
-    if (!record) records2 = this.records.filter((item) => item.id !== id2);
-    else if (this.records.some((item) => item.id === id2)) records2 = this.records.map((item) => item.id === id2 ? record : item);
-    else records2 = [...this.records, record];
+  write(record, removeUrl) {
+    let records2 = removeUrl ? this.records.filter((item) => item.url !== removeUrl) : this.records;
+    if (record) {
+      records2 = records2.some((item) => item.url === record.url) ? records2.map((item) => item.url === record.url ? record : item) : [...records2, record];
+    }
     try {
       this.store.set(records2);
     } catch {
@@ -158,13 +159,24 @@ class Connections {
     }
     this.records = records2;
   }
-  save(input, caller) {
-    const id2 = input.id ?? node_crypto.randomUUID();
-    return this.run(id2, caller, async (signal) => {
-      const previous = input.id === void 0 ? void 0 : this.record(id2);
-      const config = configuration(id2, input);
-      await this.activate(config, previous, input, signal);
-      return id2;
+  async save(input, caller) {
+    let config;
+    try {
+      config = configuration(input);
+    } catch (error) {
+      throw publicError(error);
+    }
+    return this.run(input.id ? [input.id, config.url] : config.url, caller, async (signal) => {
+      const original = input.id === void 0 ? void 0 : this.records.find((item) => item.url === input.id);
+      if (input.id !== void 0 && !original) {
+        throw new ConnectionError("此服务器已被删除，请重新打开设置。");
+      }
+      const existing = this.records.find((item) => item.url === config.url);
+      const previous = input.id === void 0 ? existing : original;
+      if (input.id === void 0 && !input.name.trim() && existing) config.name = existing.name;
+      const replace = original && original.url !== config.url ? original.url : void 0;
+      await this.activate(config, previous, input, signal, void 0, replace);
+      return config.url;
     });
   }
   reconnect(id2, caller, force = false) {
@@ -176,7 +188,7 @@ class Connections {
         this.changed();
       }
       try {
-        return await this.activate(configuration(id2, record), record, void 0, signal, force ? void 0 : session?.relay);
+        return await this.activate(configuration(record), record, void 0, signal, force ? void 0 : session?.relay);
       } catch (error) {
         if (!this.lifetime.signal.aborted) {
           const failure = publicError(error);
@@ -193,8 +205,8 @@ class Connections {
       }
     });
   }
-  async activate(config, previous, input, signal, reusable) {
-    const { id: id2 } = config;
+  async activate(config, previous, input, signal, reusable, replace) {
+    const id2 = config.url;
     const old = this.sessions.get(id2);
     const password = input?.password ?? (previous?.url === config.url ? old?.credentials?.password ?? previous?.password : void 0);
     if (!config.pairing && /[^\x00-\x7f]/u.test(password ?? "")) {
@@ -204,7 +216,7 @@ class Connections {
       );
     }
     const saved = previous?.ciphertext;
-    const cached = old?.credentials?.passphrase;
+    const cached = (replace ? this.sessions.get(replace) : old)?.credentials?.passphrase;
     let passphrase = input?.passphrase;
     let rotate = false;
     if (passphrase === void 0 && saved) {
@@ -228,13 +240,13 @@ class Connections {
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase);
       signal.throwIfAborted();
       const finalPassword = credentials.password || void 0;
-      if (input || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
+      if (input || replace || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         const { pairing, ...record } = config;
-        this.write(id2, {
+        this.write({
           ...record,
           ...ciphertext && { ciphertext },
           ...finalPassword && { password: finalPassword }
-        });
+        }, replace);
       }
     } catch (error) {
       discard();
@@ -244,13 +256,17 @@ class Connections {
     }
     this.sessions.set(id2, { relay, credentials, state: "ready" });
     if (relay !== old?.relay) old?.relay?.close();
+    if (replace) {
+      this.sessions.get(replace)?.relay?.close();
+      this.sessions.delete(replace);
+    }
     this.changed();
     return { url: relay.url, ...credentials.password && { password: credentials.password } };
   }
   forget(id2, caller) {
     return this.run(id2, caller, () => {
       const { ciphertext, ...config } = this.record(id2);
-      if (ciphertext) this.write(id2, config);
+      if (ciphertext) this.write(config);
       const session = this.sessions.get(id2);
       if (session?.credentials) delete session.credentials.passphrase;
       this.changed();
@@ -259,7 +275,7 @@ class Connections {
   remove(id2, caller) {
     return this.run(id2, caller, () => {
       this.record(id2);
-      this.write(id2, void 0);
+      this.write(void 0, id2);
       this.sessions.get(id2)?.relay?.close();
       this.sessions.delete(id2);
       this.changed();

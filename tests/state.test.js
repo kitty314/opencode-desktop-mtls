@@ -52,25 +52,26 @@ function fixture() {
 
 test("configuration pins HTTPS and stores only normalized metadata", () => {
   const config = { ...input, name: " ", url: " https://code.example:9443/tenant/ ", certPath: resolve("TEAM.PFX") }
-  assert.deepEqual(configuration("id", config), {
-    id: "id", name: "code.example:9443", url: "https://code.example:9443/tenant", certPath: config.certPath,
+  assert.deepEqual(configuration(config), {
+    name: "code.example:9443", url: "https://code.example:9443/tenant", certPath: config.certPath,
   })
+  assert.equal(configuration({ ...input, url: " https://CODE.example:443/tenant/ " }).url, "https://code.example/tenant")
   for (const url of ["", "http://remote", "https://user:pass@remote", "https://remote/?key=x", "https://remote/#a"]) {
-    assert.throws(() => configuration("id", { ...input, url }), ConnectionError)
+    assert.throws(() => configuration({ ...input, url }), ConnectionError)
   }
   for (const certPath of ["relative.p12", resolve("client.pem")]) {
-    assert.throws(() => configuration("id", { ...input, certPath }), ConnectionError)
+    assert.throws(() => configuration({ ...input, certPath }), ConnectionError)
   }
 })
 
 test("pairing links are reduced to their server address before probing", () => {
-  assert.deepEqual(configuration("id", {
+  assert.deepEqual(configuration({
     ...input, name: "", url: "https://code.example:9443/tenant/auth/connect/one-time_code",
   }), {
-    id: "id", name: "code.example:9443", url: "https://code.example:9443/tenant", certPath: input.certPath,
+    name: "code.example:9443", url: "https://code.example:9443/tenant", certPath: input.certPath,
     pairing: { code: "one-time_code" },
   })
-  assert.throws(() => configuration("id", { ...input, url: "http://code.example/auth/connect/code" }), /HTTPS/)
+  assert.throws(() => configuration({ ...input, url: "http://code.example/auth/connect/code" }), /HTTPS/)
 })
 
 test("Linux uses only an available, identified sync keyring; macOS and Windows use async", async () => {
@@ -100,8 +101,9 @@ test("remembered secrets unlock on restart and rotate only after successful vali
   const f = fixture()
   const first = f.start()
   const id = await first.save(input)
+  assert.equal(id, input.url)
   const record = f.storage.value[0]
-  assert.deepEqual(Object.keys(record).sort(), ["certPath", "ciphertext", "id", "name", "url"])
+  assert.deepEqual(Object.keys(record).sort(), ["certPath", "ciphertext", "name", "url"])
   assert.doesNotMatch(JSON.stringify(record), /cert secret|gate-|127\.0\.0\.1/)
   assert.doesNotMatch(JSON.stringify(first.snapshot()), /opaque|ciphertext|cert secret/)
   first.close()
@@ -132,7 +134,7 @@ test("saving a pairing link persists its server address and session token, never
     url: "https://paired.example/tenant/auth/connect/pair-code",
     password: "ignored",
   })
-  const record = f.storage.value.find((item) => item.id === id)
+  const record = f.storage.value.find((item) => item.url === id)
   assert.equal(record.name, "paired.example")
   assert.equal(record.url, "https://paired.example/tenant")
   assert.equal(record.certPath, input.certPath)
@@ -179,7 +181,7 @@ test("restores a saved non-ASCII password as auth, then accepts an ASCII replace
   const f = fixture()
   const ciphertext = await f.vault.encrypt(input.passphrase)
   f.storage.value = [{
-    id: "saved", name: "团队", url: input.url, certPath: input.certPath,
+    name: "团队", url: input.url, certPath: input.certPath,
     ciphertext, password: "中文",
   }]
   let opens = 0
@@ -202,14 +204,15 @@ test("restores a saved non-ASCII password as auth, then accepts an ASCII replace
   assert.match(saved.detail, /非 ASCII/)
 
   const savedId = await service.save({
-    ...input, id: "saved",
+    ...input, id: input.url,
     password: "ascii-password",
     passphrase: undefined,
   })
-  assert.equal(savedId, "saved")
-  const savedRecord = f.storage.value.find((item) => item.id === savedId)
+  assert.equal(savedId, input.url)
+  const savedRecord = f.storage.value.find((item) => item.url === savedId)
   assert.equal(savedRecord.password, "ascii-password")
   assert.equal(savedRecord.ciphertext, ciphertext)
+  assert.equal(f.storage.value.length, 1)
   assert.equal(service.snapshot()[0].state, "ready")
   assert.equal(service.snapshot()[0].http.password, "ascii-password")
   assert.doesNotMatch(JSON.stringify(savedRecord), /中文/)
@@ -219,17 +222,17 @@ test("replaces a saved non-ASCII password with the pairing token", async () => {
   const f = fixture()
   const ciphertext = await f.vault.encrypt(input.passphrase)
   f.storage.value = [{
-    id: "paired", name: "团队", url: input.url, certPath: input.certPath,
+    name: "团队", url: input.url, certPath: input.certPath,
     ciphertext, password: "中文",
   }]
   const service = f.start()
   const id = await service.save({
-    ...input, id: "paired",
+    ...input, id: input.url,
     url: `${input.url}/auth/connect/pair-code`,
     passphrase: undefined,
     password: undefined,
   })
-  const record = f.storage.value.find((item) => item.id === id)
+  const record = f.storage.value.find((item) => item.url === id)
   assert.equal(record.password, "paired token")
   assert.doesNotMatch(JSON.stringify(record), /中文/)
   assert.equal(service.snapshot()[0].http.password, "paired token")
@@ -259,14 +262,14 @@ test("a locked keyring keeps the ciphertext and blocks saving a new passphrase",
 test("remembered passphrases survive restart; forgetting one keeps the OpenCode password", async () => {
   const f = fixture()
   const service = f.start()
-  const remembered = await service.save(input)
-  const forgotten = await service.save(input)
+  const remembered = await service.save({ ...input, url: "https://remembered.example" })
+  const forgotten = await service.save({ ...input, url: "https://forgotten.example" })
   const privateId = await service.save({ ...input, url: "https://private.example", password: "remote secret" })
   await service.forget(forgotten)
   assert.equal(service.snapshot().find((item) => item.id === forgotten).state, "ready")
   await assert.rejects(service.reconnect(forgotten), /证书口令/)
   assert.doesNotMatch(JSON.stringify(f.storage.value), /cert secret/)
-  assert.equal(f.storage.value.find((item) => item.id === privateId).password, "remote secret")
+  assert.equal(f.storage.value.find((item) => item.url === privateId).password, "remote secret")
   const endpoint = service.snapshot().find((item) => item.id === privateId).http
   assert.equal(endpoint.password, "remote secret")
   assert.deepEqual(await service.reconnect(privateId), endpoint)
@@ -284,7 +287,7 @@ test("forgetting the certificate passphrase keeps the saved OpenCode password", 
   const service = f.start()
   const id = await service.save({ ...input, url: "https://private.example", password: "remote secret" })
   await service.forget(id)
-  const record = f.storage.value.find((item) => item.id === id)
+  const record = f.storage.value.find((item) => item.url === id)
   assert.equal(record.password, "remote secret")
   assert.equal(record.ciphertext, undefined)
   assert.equal(service.snapshot()[0].hasPassword, true)
@@ -350,6 +353,97 @@ test("changing upstream never reuses the old remote password", async () => {
   assert.equal(f.storage.value[0].password, "remote secret")
 })
 
+test("changing the URL replaces the original entry and closes its relay", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  const first = await service.save({ ...input, url: one, password: "remote secret" })
+  assert.equal(first, one)
+  await service.reconnect(first)
+  const second = await service.save({
+    ...input, id: first, url: two, name: "新地址", passphrase: undefined, password: undefined,
+  })
+  assert.equal(second, two)
+  assert.deepEqual(f.storage.value.map((item) => item.url), [two])
+  assert.deepEqual(service.snapshot().map((item) => item.id), [two])
+  assert.equal(service.snapshot()[0].hasPassword, false)
+  assert.ok(f.relays[0].closed)
+  assert.notEqual(service.snapshot()[0].http.url, f.relays[0].url)
+})
+
+test("a failed URL replacement leaves the original entry and relay intact", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  const id = await service.save({ ...input, url: one, password: "remote secret" })
+  const write = f.storage.set
+  f.storage.set = () => { throw new Error("disk full") }
+  await assert.rejects(service.save({
+    ...input, id, url: two, passphrase: undefined, password: undefined,
+  }), /保存失败/)
+  assert.deepEqual(f.storage.value.map((item) => item.url), [one])
+  assert.equal(service.snapshot()[0].id, one)
+  assert.equal(service.snapshot()[0].hasPassword, true)
+  assert.equal(f.relays[0].closed, false)
+  assert.ok(f.relays[1].closed)
+  f.storage.set = write
+})
+
+test("editing to an existing URL keeps one entry and does not inherit its password", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  await service.save({ ...input, url: one })
+  const second = await service.save({ ...input, url: two, password: "remote secret" })
+  await service.reconnect(second)
+  assert.equal(f.storage.value.length, 2)
+  const third = await service.save({
+    ...input, id: one, url: two, name: "合并", passphrase: undefined, password: undefined,
+  })
+  assert.equal(third, two)
+  assert.deepEqual(f.storage.value.map((item) => item.url), [two])
+  assert.equal(f.storage.value[0].password, undefined)
+  assert.equal(service.snapshot()[0].hasPassword, false)
+  assert.equal(service.snapshot()[0].state, "ready")
+  assert.ok(f.relays[0].closed)
+  assert.ok(f.relays[1].closed)
+})
+
+test("a concurrent reconnect on the target URL cannot leak the replaced relay", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  await service.save({ ...input, url: one })
+  const target = await service.save({ ...input, url: two, password: "remote secret" })
+  await Promise.all([
+    service.reconnect(target, undefined, true),
+    service.save({ ...input, id: one, url: two, passphrase: undefined, password: undefined }),
+  ])
+  assert.deepEqual(service.snapshot().map((item) => item.id), [two])
+  const current = service.snapshot()[0].http.url
+  assert.ok(f.relays.filter((relay) => relay.url !== current).every((relay) => relay.closed))
+})
+
+test("pairing an existing URL updates its token without adding an entry", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://paired.example/tenant"
+  await service.save({ ...input, url, name: "团队", password: "old" })
+  const id = await service.save({
+    ...input, name: "", url: `${url}/auth/connect/pair-code`, passphrase: undefined, password: "ignored",
+  })
+  assert.equal(id, url)
+  assert.equal(f.storage.value.length, 1)
+  const record = f.storage.value[0]
+  assert.equal(record.name, "团队")
+  assert.equal(record.password, "paired token")
+  assert.equal(service.snapshot()[0].id, url)
+})
+
 test("failure to persist a rotated key on reconnect preserves the working endpoint and ciphertext", async () => {
   const f = fixture()
   const service = f.start()
@@ -367,12 +461,16 @@ test("failure to persist a rotated key on reconnect preserves the working endpoi
 test("multi-window operations do not lose other records or resurrect a removed server", async () => {
   const f = fixture()
   const service = f.start()
-  const [one, two] = await Promise.all([service.save(input), service.save(input)])
+  const oneInput = { ...input, url: "https://one.example/code" }
+  const twoInput = { ...input, url: "https://two.example/code" }
+  const [one, two] = await Promise.all([service.save(oneInput), service.save(twoInput)])
   assert.equal(f.storage.value.length, 2)
-  const updated = service.save({ ...input, id: one, name: "更新" })
+  const updated = service.save({ ...oneInput, id: one, name: "更新" })
   const deleted = service.remove(one)
-  const stale = service.save({ ...input, id: one })
+  const stale = service.save({ ...oneInput, id: one })
   await Promise.all([updated, deleted, assert.rejects(stale, /已被删除/)])
+  assert.deepEqual(service.snapshot().map((record) => record.id), [two])
+  await assert.rejects(service.save({ ...twoInput, id: one, url: "https://three.example" }), /已被删除/)
   assert.deepEqual(service.snapshot().map((record) => record.id), [two])
 })
 

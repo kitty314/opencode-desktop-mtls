@@ -54,7 +54,7 @@ test("the main entry provides validated IPC, window-owned native picker and clea
   assert.deepEqual(effect.Schema.encodeSync(token.spec.state)(provider.state()), { servers: [] })
   const encoded = effect.Schema.encodeSync(token.spec.state)({
     servers: [{
-      id: "one", name: "team", url: "https://remote", certPath: "/test.pfx",
+      id: "https://remote", name: "team", url: "https://remote", certPath: "/test.pfx",
       remembered: false, hasPassword: true, state: "ready", detail: "",
       http: { url: "http://127.0.0.1:1234/gate", password: "secret" },
     }],
@@ -91,19 +91,19 @@ test("the window registers the add dialog, stable server entries and host reconn
   assert.equal(menu.menu, "server.add")
   menu.run()
   assert.deepEqual(calls, ["function"])
-  snapshot = { servers: [{ id: "stable", name: "team", state: "ready", http: { url: "local", password: "secret" } }] }
+  snapshot = { servers: [{ id: "https://remote", name: "team", state: "ready", http: { url: "local", password: "secret" } }] }
   const { ready, entries: [entry] } = source()
   assert.ok(ready)
   assert.deepEqual(entry.http, { url: "local", password: "secret" })
   assert.deepEqual(await entry.reconnect(ctx.signal), { url: "local", password: "secret" })
-  assert.deepEqual(calls.at(-1), [{ id: "stable" }, { signal: ctx.signal }])
+  assert.deepEqual(calls.at(-1), [{ id: "https://remote" }, { signal: ctx.signal }])
   await entry.remove()
-  assert.deepEqual(calls.at(-1), { id: "stable" })
+  assert.deepEqual(calls.at(-1), { id: "https://remote" })
 })
 
 test("persisted records accept the saved OpenCode password", () => {
   const [record] = effect.Schema.decodeUnknownSync(records)([{
-    id: "one", name: "team", url: "https://remote", certPath: "/test.pfx", password: "secret",
+    name: "team", url: "https://remote", certPath: "/test.pfx", password: "secret",
   }])
   assert.equal(record.password, "secret")
   assert.equal(record.ciphertext, undefined)
