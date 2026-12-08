@@ -1,6 +1,6 @@
 # OpenCode Desktop mTLS
 
-用 `.p12` / `.pfx` 客户端证书连接受 mTLS 保护的远程 OpenCode Server。面向 **OpenCode Desktop V2（v2.4.4 GUI 插件 API）**；会话、流式输出、终端和健康检查仍由 Desktop 提供。
+用 `.p12` / `.pfx` 客户端证书连接受 mTLS 保护的远程 OpenCode Server。面向 **OpenCode Desktop V2（v2.4.6 GUI 插件 API）**；会话、流式输出、终端和健康检查仍由 Desktop 提供。
 
 ## 加载与使用
 
