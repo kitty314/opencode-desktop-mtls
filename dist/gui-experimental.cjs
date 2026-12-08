@@ -313,7 +313,14 @@ function endToEnd(headers) {
 function reply(response, upstream) {
   const headers = endToEnd(upstream.headers);
   headers["referrer-policy"] = "no-referrer";
-  response.writeHead(upstream.statusCode, headers);
+  try {
+    response.writeHead(upstream.statusCode, headers);
+  } catch {
+    upstream.destroy();
+    if (response.headersSent) response.destroy();
+    else if (!response.destroyed) response.writeHead(502).end();
+    return;
+  }
   response.flushHeaders();
   upstream.on("error", () => response.destroy());
   upstream.pipe(response);

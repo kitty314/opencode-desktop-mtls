@@ -269,6 +269,29 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     }
   })
 
+  it("returns 502 for an unwritable upstream status on HTTP and rejected upgrades", async (t) => {
+    const relay = await start()
+    t.after(relay.close)
+    const send = https.request
+    let upstream
+    const badStatus = t.mock.method(https, "request", (...args) =>
+      send(...args).prependOnceListener("response", (res) => {
+        res.statusCode = 99
+        upstream = res
+      }))
+
+    const options = { headers: { authorization: basic } }
+    const response = await request(relay.url + "/events", options)
+    assert.equal(response.statusCode, 502)
+    assert.equal((await body(response)).length, 0)
+    assert.ok(upstream.destroyed)
+    assert.match((await terminal(relay.url + "/pty?ticket=expired")).headers, / 502 /)
+
+    badStatus.mock.restore()
+    const info = await request(relay.url + "/api/info", options)
+    assert.equal((await body(info)).toString(), '{"version":"2.4.4"}')
+  })
+
   it("forwards terminal tickets, subprotocol, both handshake heads, and another connection", async () => {
     const relay = await start()
     try {
