@@ -26,12 +26,12 @@ function keyring() {
   }
 }
 
-function fixture() {
+function fixture(retireMs = 30_000) {
   const storage = { value: [], set(value) { this.value = structuredClone(value) } }
   const key = keyring()
   const vault = passphraseVault(key, "darwin")
   const relays = []
-  const open = async (config, credentials, signal, current) => {
+  const open = async (config, credentials, signal) => {
     const expected = config.certPath.endsWith("other.pfx") ? "new secret" : input.passphrase
     if (credentials.passphrase !== expected) throw new ConnectionError("证书口令错误", "auth")
     if (config.pairing) {
@@ -41,13 +41,46 @@ function fixture() {
     if (config.url.includes("private") && credentials.password !== "remote secret") {
       throw new ConnectionError("拒绝认证", "auth")
     }
-    if (current) return current
-    const relay = { url: `http://127.0.0.1:4321/gate-${relays.length}`, closed: false, close() { this.closed = true } }
+    return {
+      fingerprint: config.certPath,
+      discard() {},
+      attach(relay) {
+        relay.certPath = config.certPath
+        relay.gate += 1
+        relay.url = `http://127.0.0.1:${relay.port}/gate-${relay.gate}`
+        relay.active = true
+        relay.retired = false
+      },
+    }
+  }
+  const listen = async () => {
+    const relay = {
+      port: 4321 + relays.length,
+      gate: relays.length,
+      url: `http://127.0.0.1:${4321 + relays.length}/gate-${relays.length}`,
+      certPath: undefined,
+      active: false,
+      closed: false,
+      retired: false,
+      uses(fingerprint) {
+        return this.certPath === fingerprint
+      },
+      retire() {
+        this.active = false
+        this.retired = true
+      },
+      close() {
+        this.active = false
+        this.closed = true
+      },
+    }
     relays.push(relay)
     return relay
   }
-  const start = (connector = open) => new Connections({ store: storage, vault, open: connector, changed() {} })
-  return { storage, key, vault, relays, open, start }
+  const start = (connector = open, listener = listen) => new Connections({
+    store: storage, vault, open: connector, listen: listener, retireMs, changed() {},
+  })
+  return { storage, key, vault, relays, open, listen, start }
 }
 
 test("configuration pins HTTPS and stores only normalized metadata", () => {
@@ -309,6 +342,130 @@ test("changing the certificate reuses the remembered passphrase and server passw
   assert.equal(service.snapshot()[0].state, "ready")
 })
 
+test("a normal edit keeps the URL listener and gate", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const relay = f.relays[0]
+  const url = relay.url
+  await service.save({ ...input, id, name: "更新", password: "remote secret" })
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0], relay)
+  assert.equal(relay.url, url)
+  assert.equal(relay.active, true)
+})
+
+test("changing the certificate keeps the port and rotates the gate", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const relay = f.relays[0]
+  const port = relay.port
+  const url = relay.url
+  await service.save({ ...input, id, certPath: resolve("other.pfx"), passphrase: "new secret" })
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0], relay)
+  assert.equal(relay.port, port)
+  assert.notEqual(relay.url, url)
+  assert.equal(relay.active, true)
+})
+
+test("a failed certificate change leaves the current gate intact", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const relay = f.relays[0]
+  const url = relay.url
+  const write = f.storage.set
+  f.storage.set = () => { throw new Error("disk full") }
+  await assert.rejects(service.save({
+    ...input, id, certPath: resolve("other.pfx"), passphrase: "new secret",
+  }), /保存失败/)
+  assert.equal(f.relays.length, 1)
+  assert.equal(relay.url, url)
+  assert.equal(relay.active, true)
+  f.storage.set = write
+  assert.deepEqual(await service.reconnect(id), { url })
+})
+
+test("a forced reconnect rotates the gate on the same listener", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const relay = f.relays[0]
+  const port = relay.port
+  const url = relay.url
+  await service.reconnect(id, undefined, true)
+  assert.equal(f.relays.length, 1)
+  assert.equal(relay.port, port)
+  assert.notEqual(relay.url, url)
+  const forced = relay.url
+  await service.reconnect(id)
+  assert.equal(relay.url, forced)
+})
+
+test("a removed URL retires its listener and re-adding reuses the port", async () => {
+  const f = fixture(50)
+  const service = f.start()
+  const url = "https://retire.example/code"
+  await service.save({ ...input, url })
+  const relay = f.relays[0]
+  const port = relay.port
+  const gate = relay.url
+  await service.remove(url)
+  assert.equal(relay.retired, true)
+  assert.equal(relay.closed, false)
+  assert.equal(service.listeners.has(url), true)
+
+  await service.save({ ...input, url })
+  assert.equal(f.relays.length, 1)
+  assert.equal(relay.port, port)
+  assert.notEqual(relay.url, gate)
+  assert.equal(relay.active, true)
+
+  await service.remove(url)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(relay.closed, true)
+  assert.equal(service.listeners.has(url), false)
+})
+
+test("a retired listener closes while an async keychain prompt is open", async () => {
+  const f = fixture(30)
+  const service = f.start()
+  const url = "https://retire-blocked.example/code"
+  await service.save({ ...input, url })
+  const retired = f.relays[0]
+  await service.remove(url)
+
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.encryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const readd = service.save({ ...input, url, password: "new" })
+  await prompt.promise
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(retired.closed, true)
+  assert.equal(service.listeners.has(url), false)
+
+  answer.resolve(Buffer.from("late"))
+  await readd
+  assert.equal(f.relays.length, 2)
+  const fresh = f.relays[1]
+  assert.notEqual(fresh, retired)
+  assert.notEqual(fresh.url, retired.url)
+  assert.notEqual(fresh.gate, retired.gate)
+  assert.equal(service.listeners.get(url), fresh)
+  assert.equal(service.snapshot()[0].http.url, fresh.url)
+})
+
+test("different URLs keep separate listeners", async () => {
+  const f = fixture()
+  const service = f.start()
+  await service.save({ ...input, url: "https://one.example/code" })
+  await service.save({ ...input, url: "https://two.example/code" })
+  assert.equal(f.relays.length, 2)
+  assert.notEqual(f.relays[0].port, f.relays[1].port)
+  assert.ok(f.relays.every((relay) => relay.active))
+})
+
 test("a failed edit, encryption, or store write leaves the live relay and original record intact", async () => {
   const f = fixture()
   const service = f.start()
@@ -322,24 +479,29 @@ test("a failed edit, encryption, or store write leaves the live relay and origin
   const encrypt = f.key.encryptStringAsync
   f.key.encryptStringAsync = () => { throw new Error("keychain error") }
   await assert.rejects(service.save({ ...replacement, passphrase: "new secret" }), /系统密钥库/)
-  assert.ok(f.relays[1].closed)
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0].url, endpoint.url)
   f.key.encryptStringAsync = encrypt
   const write = f.storage.set
   f.storage.set = () => { throw new Error("disk full") }
   await assert.rejects(service.save({ ...input, id }), /保存失败/)
   await assert.rejects(service.forget(id), /保存失败/)
   await assert.rejects(service.remove(id), /保存失败/)
-  assert.ok(f.relays[2].closed)
+  assert.equal(f.relays.length, 1)
   assert.equal(f.relays[0].closed, false)
   assert.deepEqual(await service.reconnect(id), endpoint)
   assert.deepEqual(f.storage.value, previous)
   f.storage.set = write
   await service.save({ ...replacement, passphrase: "new secret" })
-  assert.ok(f.relays[0].closed)
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0].closed, false)
+  assert.notEqual(f.relays[0].url, endpoint.url)
   assert.equal(f.storage.value[0].certPath, replacement.certPath)
   assert.equal((await f.vault.decrypt(f.storage.value[0].ciphertext)).result, "new secret")
   await service.remove(id)
-  assert.ok(f.relays.at(-1).closed)
+  assert.equal(f.relays.length, 1)
+  assert.equal(f.relays[0].retired, true)
+  assert.equal(f.relays[0].closed, false)
   assert.deepEqual(f.storage.value, [])
 })
 
@@ -354,7 +516,7 @@ test("changing upstream reuses the old remote password", async () => {
   assert.equal(f.storage.value[0].password, "remote secret")
 })
 
-test("changing the URL replaces the original entry and closes its relay", async () => {
+test("changing the URL replaces the original entry and retires its relay", async () => {
   const f = fixture()
   const service = f.start()
   const one = "https://one.example/code"
@@ -370,7 +532,8 @@ test("changing the URL replaces the original entry and closes its relay", async 
   assert.deepEqual(service.snapshot().map((item) => item.id), [two])
   assert.equal(f.storage.value[0].password, "remote secret")
   assert.equal(service.snapshot()[0].hasPassword, true)
-  assert.ok(f.relays[0].closed)
+  assert.equal(f.relays[0].retired, true)
+  assert.equal(f.relays[0].closed, false)
   assert.notEqual(service.snapshot()[0].http.url, f.relays[0].url)
 })
 
@@ -410,8 +573,10 @@ test("editing to an existing URL reuses the original password, not the target's"
   assert.equal(f.storage.value[0].password, "one-secret")
   assert.equal(service.snapshot()[0].hasPassword, true)
   assert.equal(service.snapshot()[0].state, "ready")
-  assert.ok(f.relays[0].closed)
-  assert.ok(f.relays[1].closed)
+  assert.equal(f.relays[0].retired, true)
+  assert.equal(f.relays[0].closed, false)
+  assert.equal(f.relays[1].closed, false)
+  assert.equal(f.relays[1].active, true)
 })
 
 test("an explicitly empty password on URL replacement is not reused", async () => {
@@ -439,7 +604,7 @@ test("a concurrent reconnect on the target URL cannot leak the replaced relay", 
   ])
   assert.deepEqual(service.snapshot().map((item) => item.id), [two])
   const current = service.snapshot()[0].http.url
-  assert.ok(f.relays.filter((relay) => relay.url !== current).every((relay) => relay.closed))
+  assert.ok(f.relays.filter((relay) => relay.url !== current).every((relay) => relay.closed || relay.retired))
 })
 
 test("pairing an existing URL overwrites it from the add form", async () => {
@@ -525,8 +690,8 @@ test("disabling during a pending save closes the unpublished relay and prevents 
   const f = fixture()
   const started = Promise.withResolvers()
   const resume = Promise.withResolvers()
-  const service = f.start(async (...args) => {
-    const relay = await f.open(...args)
+  const service = f.start(f.open, async (...args) => {
+    const relay = await f.listen(...args)
     started.resolve()
     await resume.promise
     return relay
@@ -540,7 +705,7 @@ test("disabling during a pending save closes the unpublished relay and prevents 
   assert.deepEqual(f.storage.value, [])
 })
 
-test("canceling while the keychain is open immediately releases only the candidate", async () => {
+test("canceling while the keychain is open leaves the current relay", async () => {
   const f = fixture()
   const service = f.start()
   const id = await service.save(input)
@@ -551,8 +716,9 @@ test("canceling while the keychain is open immediately releases only the candida
   const pending = service.save({ ...input, id }, caller.signal)
   await prompt.promise
   caller.abort()
+  assert.equal(f.relays.length, 1)
   assert.equal(f.relays[0].closed, false)
-  assert.equal(f.relays[1].closed, true)
+  assert.equal(f.relays[0].active, true)
   answer.resolve(Buffer.from("late"))
   await assert.rejects(pending)
   assert.deepEqual(f.storage.value, before)

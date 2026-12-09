@@ -1,14 +1,15 @@
 import { dialog, safeStorage } from "electron"
 import { Mtls, records } from "./contract.js"
 import { Connections } from "./connections.js"
-import { openRelay } from "./relay.js"
+import { listenRelay } from "./forward.js"
+import { probeRelay } from "./relay.js"
 import { passphraseVault } from "./vault.js"
 
 export function main(ctx) {
   const vault = passphraseVault(safeStorage, process.platform)
   const connections = new Connections({
     store: ctx.storage.store("servers", { schema: records, initial: [] }),
-    vault, open: openRelay, changed: () => provider.changed(),
+    vault, open: probeRelay, listen: listenRelay, changed: () => provider.changed(),
   })
   const provider = ctx.provide(Mtls, {
     state: () => ({ servers: connections.snapshot() }),

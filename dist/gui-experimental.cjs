@@ -4,13 +4,13 @@ const gui$1 = require("@opencode/plugin/gui");
 const electron = require("electron");
 const effect = require("effect");
 const node_path = require("node:path");
+const http = require("node:http");
 const https = require("node:https");
-const promises = require("node:fs/promises");
 const node_crypto = require("node:crypto");
+const node_events = require("node:events");
+const promises = require("node:fs/promises");
 const node_tls = require("node:tls");
 const client = require("@opencode/client");
-const http = require("node:http");
-const node_events = require("node:events");
 const web = require("solid-js/web");
 const solidJs = require("solid-js");
 const fields = { name: effect.Schema.String, url: effect.Schema.String, certPath: effect.Schema.String };
@@ -90,13 +90,17 @@ function configuration(input) {
   };
 }
 class Connections {
-  constructor({ store, vault, open, changed }) {
+  constructor({ store, vault, open, listen, changed, retireMs = 3e4 }) {
     this.store = store;
     this.records = store.value;
     this.vault = vault;
     this.open = open;
+    this.listen = listen;
     this.changed = changed;
+    this.retireMs = retireMs;
     this.sessions = /* @__PURE__ */ new Map();
+    this.listeners = /* @__PURE__ */ new Map();
+    this.timers = /* @__PURE__ */ new Map();
     this.pending = /* @__PURE__ */ new Map();
     this.lifetime = new AbortController();
   }
@@ -159,6 +163,26 @@ class Connections {
     }
     this.records = records2;
   }
+  cancelRetire(id2) {
+    const timer = this.timers.get(id2);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(id2);
+  }
+  retire(id2) {
+    this.cancelRetire(id2);
+    const relay = this.listeners.get(id2);
+    if (!relay) return;
+    relay.retire();
+    const timer = setTimeout(() => {
+      if (this.timers.get(id2) !== timer) return;
+      this.timers.delete(id2);
+      if (this.listeners.get(id2) !== relay || relay.active) return;
+      relay.close();
+      this.listeners.delete(id2);
+    }, this.retireMs);
+    timer.unref?.();
+    this.timers.set(id2, timer);
+  }
   async save(input, caller) {
     let config;
     try {
@@ -172,7 +196,7 @@ class Connections {
         throw new ConnectionError("此服务器已被删除，请重新打开设置。");
       }
       const replace = original && original.url !== config.url ? original.url : void 0;
-      await this.activate(config, original, input, signal, void 0, replace);
+      await this.activate(config, original, input, signal, replace);
       return config.url;
     });
   }
@@ -185,7 +209,7 @@ class Connections {
         this.changed();
       }
       try {
-        return await this.activate(configuration(record), record, void 0, signal, force ? void 0 : session?.relay);
+        return await this.activate(configuration(record), record, void 0, signal, void 0, force);
       } catch (error) {
         if (!this.lifetime.signal.aborted) {
           const failure = publicError(error);
@@ -202,7 +226,7 @@ class Connections {
       }
     });
   }
-  async activate(config, previous, input, signal, reusable, replace) {
+  async activate(config, previous, input, signal, replace, force = false) {
     const id2 = config.url;
     const old = this.sessions.get(id2);
     const source = previous ? replace ? this.sessions.get(replace) : old : void 0;
@@ -224,11 +248,11 @@ class Connections {
     }
     const credentials = { passphrase: passphrase ?? cached ?? "", password };
     signal.throwIfAborted();
-    const relay = await this.open(config, credentials, signal, reusable);
-    let unpublished = relay !== old?.relay;
+    const probe2 = await this.open(config, credentials, signal);
+    let listener, created = false, reuse = false;
     const discard = () => {
-      if (unpublished) relay.close();
-      unpublished = false;
+      probe2.discard();
+      if (created) listener?.close();
     };
     signal.addEventListener("abort", discard, { once: true });
     try {
@@ -238,6 +262,18 @@ class Connections {
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase);
       signal.throwIfAborted();
       const finalPassword = credentials.password || void 0;
+      const current = this.listeners.get(id2);
+      reuse = !force && current?.active && current.uses(probe2.fingerprint);
+      listener = current;
+      if (reuse) {
+        probe2.discard();
+      } else {
+        if (!listener) {
+          listener = await this.listen(signal);
+          created = true;
+        }
+        signal.throwIfAborted();
+      }
       if (input || replace || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         const { pairing, ...record } = config;
         this.write({
@@ -252,10 +288,13 @@ class Connections {
     } finally {
       signal.removeEventListener("abort", discard);
     }
+    if (!reuse) probe2.attach(listener);
+    const relay = listener;
+    this.cancelRetire(id2);
+    this.listeners.set(id2, relay);
     this.sessions.set(id2, { relay, credentials, state: "ready" });
-    if (relay !== old?.relay) old?.relay?.close();
     if (replace) {
-      this.sessions.get(replace)?.relay?.close();
+      this.retire(replace);
       this.sessions.delete(replace);
     }
     this.changed();
@@ -274,14 +313,17 @@ class Connections {
     return this.run(id2, caller, () => {
       this.record(id2);
       this.write(void 0, id2);
-      this.sessions.get(id2)?.relay?.close();
+      this.retire(id2);
       this.sessions.delete(id2);
       this.changed();
     });
   }
   close() {
     this.lifetime.abort();
-    for (const session of this.sessions.values()) session.relay?.close();
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    for (const relay of this.listeners.values()) relay.close();
+    this.listeners.clear();
     this.sessions.clear();
   }
 }
@@ -352,35 +394,40 @@ function switchProtocols(client2, remote, response, clientHead, remoteHead) {
   client2.pipe(remote);
   remote.pipe(client2);
 }
-async function listenRelay(upstream, agent, signal) {
-  const gate = "/" + node_crypto.randomBytes(32).toString("base64url");
-  const base = upstream.pathname.replace(/\/+$/, "");
+async function listenRelay(signal) {
   const sockets = /* @__PURE__ */ new Set();
-  const lifetime = new AbortController();
+  let target;
   function track(socket) {
     sockets.add(socket);
     socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
   }
-  function request(input, path, upgrade = false) {
+  function request(current, input, path, upgrade = false) {
     const headers = endToEnd(input.headers);
     delete headers.referer;
-    headers.host = upstream.host;
+    headers.host = current.upstream.host;
     if (upgrade) {
       headers.connection = "Upgrade";
       headers.upgrade = "websocket";
     } else if (input.headers["transfer-encoding"]) {
       headers["transfer-encoding"] = input.headers["transfer-encoding"];
     }
-    return https.request(upstream, { agent, method: input.method, path, headers, signal: lifetime.signal });
+    return https.request(current.upstream, {
+      agent: current.agent,
+      method: input.method,
+      path,
+      headers,
+      signal: current.lifetime.signal
+    });
   }
   const server = http.createServer((input, output) => {
-    const path = upstreamPath(input.url, gate, base);
+    const current = target;
+    const path = current && upstreamPath(input.url, current.gate, current.base);
     if (!path) {
       output.writeHead(403).end();
       return;
     }
-    const outgoing = request(input, path);
+    const outgoing = request(current, input, path);
     outgoing.on("error", () => {
       if (output.headersSent) output.destroy();
       else if (!output.destroyed) output.writeHead(502).end();
@@ -393,12 +440,13 @@ async function listenRelay(upstream, agent, signal) {
     input.pipe(outgoing);
   });
   server.on("upgrade", (input, client2, head) => {
-    const path = upstreamPath(input.url, gate, base);
+    const current = target;
+    const path = current && upstreamPath(input.url, current.gate, current.base);
     if (!path) return rejectUpgrade(client2, 403);
     if (input.method !== "GET" || input.headers.upgrade?.toLowerCase() !== "websocket") {
       return rejectUpgrade(client2, 400);
     }
-    const outgoing = request(input, path, true);
+    const outgoing = request(current, input, path, true);
     client2.once("close", () => outgoing.destroy());
     outgoing.on("error", () => {
       if (!client2.destroyed && !client2.writableEnded) rejectUpgrade(client2, 502);
@@ -426,17 +474,45 @@ async function listenRelay(upstream, agent, signal) {
     outgoing.end();
   });
   server.on("connection", track);
-  const close = () => {
-    lifetime.abort();
-    server.close();
+  function stopSockets() {
+    target?.lifetime.abort();
+    target?.agent.destroy();
+    target = void 0;
     for (const socket of sockets) socket.destroy();
+  }
+  const close = () => {
+    stopSockets();
+    if (server.listening) server.close();
+  };
+  const attach = (upstream, agent, fingerprint) => {
+    stopSockets();
+    target = {
+      upstream,
+      agent,
+      fingerprint,
+      gate: "/" + node_crypto.randomBytes(32).toString("base64url"),
+      base: upstream.pathname.replace(/\/+$/, ""),
+      lifetime: new AbortController()
+    };
   };
   try {
     signal.throwIfAborted();
     const ready = node_events.once(server, "listening", { signal });
-    server.listen({ host: "127.0.0.1", port: 0, signal: lifetime.signal });
+    server.listen({ host: "127.0.0.1", port: 0 });
     await ready;
-    return { url: `http://127.0.0.1:${server.address().port}${gate}`, close };
+    const port = server.address().port;
+    return {
+      attach,
+      retire: stopSockets,
+      close,
+      get active() {
+        return Boolean(target);
+      },
+      uses: (fingerprint) => target?.fingerprint === fingerprint,
+      get url() {
+        return target ? `http://127.0.0.1:${port}${target.gate}` : void 0;
+      }
+    };
   } catch (error) {
     close();
     throw error;
@@ -454,7 +530,9 @@ async function certificate(path, passphrase, signal) {
     const { privateKey, certificate: certificate2, additionalCertificates } = node_crypto.parsePKCS12(pfx, { passphrase });
     const key = privateKey.export({ type: "pkcs8", format: "pem" });
     const cert = [certificate2, ...additionalCertificates].map((item) => item.toString()).join("\n");
-    return { pfx, secureContext: node_tls.createSecureContext({ key, cert }) };
+    const fingerprint = node_crypto.createHash("sha256").update(pfx).digest("base64url");
+    pfx.fill(0);
+    return { fingerprint, secureContext: node_tls.createSecureContext({ key, cert }) };
   } catch {
     pfx.fill(0);
     throw new ConnectionError("无法打开 PKCS#12 文件，请检查证书并输入正确的证书口令。", "auth");
@@ -523,16 +601,11 @@ async function probe(upstream, agent, authorization, signal) {
     throw new ConnectionError("HTTPS 连接测试失败，请检查网络、代理、证书信任和主机名后重试。");
   }
 }
-async function openRelay(config, credentials, signal, current) {
+async function probeRelay(config, credentials, signal) {
   const upstream = new URL(config.url);
   const { passphrase } = credentials;
-  const { pfx, secureContext } = await certificate(config.certPath, passphrase, signal);
-  let agent, listener;
-  const close = () => {
-    listener?.close();
-    agent?.destroy();
-    pfx.fill(0);
-  };
+  const { fingerprint, secureContext } = await certificate(config.certPath, passphrase, signal);
+  let agent;
   try {
     agent = new https.Agent({
       secureContext,
@@ -546,14 +619,13 @@ async function openRelay(config, credentials, signal, current) {
     }
     const authorization = credentials.password ? "Basic " + Buffer.from(`opencode:${credentials.password}`).toString("base64") : void 0;
     await probe(upstream, agent, authorization, signal);
-    if (current?.usesCertificate(pfx)) {
-      close();
-      return current;
-    }
-    listener = await listenRelay(upstream, agent, signal);
-    return { url: listener.url, close, usesCertificate: (bytes) => pfx.equals(bytes) };
+    return {
+      fingerprint,
+      attach: (listener) => listener.attach(upstream, agent, fingerprint),
+      discard: () => agent.destroy()
+    };
   } catch (error) {
-    close();
+    agent?.destroy();
     throw error;
   }
 }
@@ -601,7 +673,8 @@ function main(ctx) {
   const connections = new Connections({
     store: ctx.storage.store("servers", { schema: records, initial: [] }),
     vault,
-    open: openRelay,
+    open: probeRelay,
+    listen: listenRelay,
     changed: () => provider.changed()
   });
   const provider = ctx.provide(Mtls, {

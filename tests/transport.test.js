@@ -9,8 +9,8 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import { fileURLToPath } from "node:url"
 import { OpenCode } from "@opencode/client"
 import { createPersistentPtyClient } from "@opencode/client/solid"
-import { openRelay } from "../src/relay.js"
-import { upstreamPath } from "../src/forward.js"
+import { listenRelay, upstreamPath } from "../src/forward.js"
+import { probeRelay } from "../src/relay.js"
 import { needsPki, testPki } from "./pki.js"
 
 test("HTTP and upgrade targets require a complete capability segment and stay under the base path", () => {
@@ -87,7 +87,13 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
   const paired = "Basic " + Buffer.from("opencode:paired-token").toString("base64")
   const credentials = { passphrase: "test-only", password: "remote-password" }
   let stream
-  const start = (record = config, creds = credentials) => openRelay(record, creds, new AbortController().signal)
+  const start = async (record = config, creds = credentials) => {
+    const signal = new AbortController().signal
+    const probe = await probeRelay(record, creds, signal)
+    const listener = await listenRelay(signal)
+    probe.attach(listener)
+    return listener
+  }
 
   before(async () => {
     savedCAs = getCACertificates("default")
@@ -171,6 +177,7 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
 
   it("streams arbitrary methods, binary bodies, repeated query keys and end-to-end headers", async () => {
     const relay = await start()
+    const url = relay.url
     try {
       const bytes = Buffer.from([0, 1, 224, 255])
       const response = await request(relay.url + "/unknown/%2F?x=1&x=2", {
@@ -193,7 +200,7 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     } finally {
       relay.close()
     }
-    await assert.rejects(request(relay.url))
+    await assert.rejects(request(url))
   })
 
   it("passes the caller's authentication through without adding the configured password", async () => {
@@ -271,7 +278,7 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
 
   it("returns 502 for an unwritable upstream status on HTTP and rejected upgrades", async (t) => {
     const relay = await start()
-    t.after(relay.close)
+    t.after(() => relay.close())
     const send = https.request
     let upstream
     const badStatus = t.mock.method(https, "request", (...args) =>
@@ -335,12 +342,72 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     }
   })
 
+  it("retires a listener without releasing its port", async () => {
+    const relay = await start()
+    const url = relay.url
+    try {
+      relay.retire()
+      const retired = await request(url + "/api/info", { headers: { authorization: basic } })
+      assert.equal(retired.statusCode, 403)
+      await body(retired)
+      const stillBound = await request(url + "/api/info")
+      assert.equal(stillBound.statusCode, 403)
+      await body(stillBound)
+    } finally {
+      relay.close()
+    }
+    await assert.rejects(request(url))
+  })
+
+  it("rotates the gate on update and can discard or reattach the candidate", async () => {
+    const relay = await start()
+    const url = relay.url
+    const port = new URL(url).port
+    const signal = new AbortController().signal
+    const get = (target) => request(target + "/api/info", { agent: false, headers: { authorization: basic } })
+    try {
+      const discarded = await probeRelay(config, credentials, signal)
+      discarded.discard()
+      const still = await get(url)
+      assert.equal(still.statusCode, 200)
+      await body(still)
+
+      const forced = await probeRelay(config, credentials, signal)
+      forced.attach(relay)
+      const rotated = relay.url
+      assert.equal(new URL(rotated).port, port)
+      assert.notEqual(rotated, url)
+      const old = await get(url)
+      assert.equal(old.statusCode, 403)
+      await body(old)
+      const fresh = await get(rotated)
+      assert.equal(fresh.statusCode, 200)
+      await body(fresh)
+
+      relay.retire()
+      const retired = await get(rotated)
+      assert.equal(retired.statusCode, 403)
+      await body(retired)
+      const reattached = await probeRelay(config, credentials, signal)
+      reattached.attach(relay)
+      const revived = relay.url
+      assert.equal(new URL(revived).port, port)
+      assert.notEqual(revived, rotated)
+      const revivedResponse = await get(revived)
+      assert.equal(revivedResponse.statusCode, 200)
+      await body(revivedResponse)
+    } finally {
+      relay.close()
+    }
+  })
+
   it("revalidates the certificate on reconnect without interrupting a healthy listener", async () => {
     const relay = await start()
     try {
       const count = observed.length
-      const same = await openRelay(config, credentials, new AbortController().signal, relay)
-      assert.equal(same, relay)
+      const probe = await probeRelay(config, credentials, new AbortController().signal)
+      assert.ok(relay.uses(probe.fingerprint))
+      probe.discard()
       assert.equal(observed.length, count + 1)
       const response = await request(relay.url + "/api/info", { headers: { authorization: basic } })
       assert.equal(response.statusCode, 200)

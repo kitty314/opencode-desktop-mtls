@@ -1,10 +1,9 @@
 import https from "node:https"
 import { readFile, stat } from "node:fs/promises"
-import { parsePKCS12 } from "node:crypto"
+import { createHash, parsePKCS12 } from "node:crypto"
 import { createSecureContext } from "node:tls"
 import { isUnauthorizedError, OpenCode } from "@opencode/client"
 import { ConnectionError } from "./config.js"
-import { listenRelay } from "./forward.js"
 
 async function certificate(path, passphrase, signal) {
   let pfx
@@ -18,7 +17,9 @@ async function certificate(path, passphrase, signal) {
     const { privateKey, certificate, additionalCertificates } = parsePKCS12(pfx, { passphrase })
     const key = privateKey.export({ type: "pkcs8", format: "pem" })
     const cert = [certificate, ...additionalCertificates].map((item) => item.toString()).join("\n")
-    return { pfx, secureContext: createSecureContext({ key, cert }) }
+    const fingerprint = createHash("sha256").update(pfx).digest("base64url")
+    pfx.fill(0)
+    return { fingerprint, secureContext: createSecureContext({ key, cert }) }
   } catch {
     pfx.fill(0)
     throw new ConnectionError("无法打开 PKCS#12 文件，请检查证书并输入正确的证书口令。", "auth")
@@ -89,16 +90,13 @@ async function probe(upstream, agent, authorization, signal) {
   }
 }
 
-export async function openRelay(config, credentials, signal, current) {
+// Probe with a candidate agent without touching the running listener. The
+// caller acquires or creates the listener only after its own slow work.
+export async function probeRelay(config, credentials, signal) {
   const upstream = new URL(config.url)
   const { passphrase } = credentials
-  const { pfx, secureContext } = await certificate(config.certPath, passphrase, signal)
-  let agent, listener
-  const close = () => {
-    listener?.close()
-    agent?.destroy()
-    pfx.fill(0)
-  }
+  const { fingerprint, secureContext } = await certificate(config.certPath, passphrase, signal)
+  let agent
   try {
     agent = new https.Agent({
       secureContext,
@@ -116,16 +114,13 @@ export async function openRelay(config, credentials, signal, current) {
       ? "Basic " + Buffer.from(`opencode:${credentials.password}`).toString("base64")
       : undefined
     await probe(upstream, agent, authorization, signal)
-    // Another window may still be streaming. A reconnect with the same file and
-    // unchanged configuration can keep the revalidated endpoint and its sockets.
-    if (current?.usesCertificate(pfx)) {
-      close()
-      return current
+    return {
+      fingerprint,
+      attach: (listener) => listener.attach(upstream, agent, fingerprint),
+      discard: () => agent.destroy(),
     }
-    listener = await listenRelay(upstream, agent, signal)
-    return { url: listener.url, close, usesCertificate: (bytes) => pfx.equals(bytes) }
   } catch (error) {
-    close()
+    agent?.destroy()
     throw error
   }
 }

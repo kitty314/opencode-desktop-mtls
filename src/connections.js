@@ -3,13 +3,19 @@ import { configuration, ConnectionError, publicError } from "./config.js"
 // The store is synchronous. All slow work happens before the single write and
 // endpoint swap; operations on one entry are ordered across all desktop windows.
 export class Connections {
-  constructor({ store, vault, open, changed }) {
+  constructor({ store, vault, open, listen, changed, retireMs = 30_000 }) {
     this.store = store
     this.records = store.value
     this.vault = vault
     this.open = open
+    this.listen = listen
     this.changed = changed
+    this.retireMs = retireMs
     this.sessions = new Map()
+    // A listener outlives the record while the host may still hold its queued
+    // requests. Removed URLs stay here for retireMs before the port is closed.
+    this.listeners = new Map()
+    this.timers = new Map()
     this.pending = new Map()
     this.lifetime = new AbortController()
   }
@@ -82,6 +88,28 @@ export class Connections {
     this.records = records
   }
 
+  cancelRetire(id) {
+    const timer = this.timers.get(id)
+    if (timer) clearTimeout(timer)
+    this.timers.delete(id)
+  }
+
+  retire(id) {
+    this.cancelRetire(id)
+    const relay = this.listeners.get(id)
+    if (!relay) return
+    relay.retire()
+    const timer = setTimeout(() => {
+      if (this.timers.get(id) !== timer) return
+      this.timers.delete(id)
+      if (this.listeners.get(id) !== relay || relay.active) return
+      relay.close()
+      this.listeners.delete(id)
+    }, this.retireMs)
+    timer.unref?.()
+    this.timers.set(id, timer)
+  }
+
   async save(input, caller) {
     let config
     try {
@@ -100,7 +128,7 @@ export class Connections {
       }
       // Adding uses only this form; an edit reuses the entry the dialog came from.
       const replace = original && original.url !== config.url ? original.url : undefined
-      await this.activate(config, original, input, signal, undefined, replace)
+      await this.activate(config, original, input, signal, replace)
       return config.url
     })
   }
@@ -114,7 +142,7 @@ export class Connections {
         this.changed()
       }
       try {
-        return await this.activate(configuration(record), record, undefined, signal, force ? undefined : session?.relay)
+        return await this.activate(configuration(record), record, undefined, signal, undefined, force)
       } catch (error) {
         if (!this.lifetime.signal.aborted) {
           const failure = publicError(error)
@@ -134,7 +162,7 @@ export class Connections {
     })
   }
 
-  async activate(config, previous, input, signal, reusable, replace) {
+  async activate(config, previous, input, signal, replace, force = false) {
     const id = config.url
     const old = this.sessions.get(id)
     // Adding an existing URL uses only this form. Edits and reconnects reuse the
@@ -162,11 +190,13 @@ export class Connections {
     }
     const credentials = { passphrase: passphrase ?? cached ?? "", password }
     signal.throwIfAborted()
-    const relay = await this.open(config, credentials, signal, reusable)
-    let unpublished = relay !== old?.relay
+    // Probe before touching a listener: a failed keychain or write must leave
+    // the endpoint the host is already using unchanged.
+    const probe = await this.open(config, credentials, signal)
+    let listener, created = false, reuse = false
     const discard = () => {
-      if (unpublished) relay.close()
-      unpublished = false
+      probe.discard()
+      if (created) listener?.close()
     }
     // A native keychain prompt can outlive its dialog or the plugin itself.
     signal.addEventListener("abort", discard, { once: true })
@@ -177,6 +207,20 @@ export class Connections {
       else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase)
       signal.throwIfAborted()
       const finalPassword = credentials.password || undefined
+      // Read the listener only after the keychain settled. A retired timer may
+      // have closed it by now; in that case a new listener is created below.
+      const current = this.listeners.get(id)
+      reuse = !force && current?.active && current.uses(probe.fingerprint)
+      listener = current
+      if (reuse) {
+        probe.discard()
+      } else {
+        if (!listener) {
+          listener = await this.listen(signal)
+          created = true
+        }
+        signal.throwIfAborted()
+      }
       if (input || replace || ciphertext !== previous?.ciphertext || finalPassword !== previous?.password) {
         // The pairing code is single-use and only needed for this activation.
         const { pairing, ...record } = config
@@ -192,10 +236,14 @@ export class Connections {
     } finally {
       signal.removeEventListener("abort", discard)
     }
+    // Everything below is synchronous; a retire timer cannot interleave.
+    if (!reuse) probe.attach(listener)
+    const relay = listener
+    this.cancelRetire(id)
+    this.listeners.set(id, relay)
     this.sessions.set(id, { relay, credentials, state: "ready" })
-    if (relay !== old?.relay) old?.relay?.close()
     if (replace) {
-      this.sessions.get(replace)?.relay?.close()
+      this.retire(replace)
       this.sessions.delete(replace)
     }
     this.changed()
@@ -216,7 +264,7 @@ export class Connections {
     return this.run(id, caller, () => {
       this.record(id)
       this.write(undefined, id)
-      this.sessions.get(id)?.relay?.close()
+      this.retire(id)
       this.sessions.delete(id)
       this.changed()
     })
@@ -224,7 +272,10 @@ export class Connections {
 
   close() {
     this.lifetime.abort()
-    for (const session of this.sessions.values()) session.relay?.close()
+    for (const timer of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
+    for (const relay of this.listeners.values()) relay.close()
+    this.listeners.clear()
     this.sessions.clear()
   }
 }

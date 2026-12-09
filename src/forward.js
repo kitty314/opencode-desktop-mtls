@@ -60,11 +60,9 @@ function switchProtocols(client, remote, response, clientHead, remoteHead) {
   remote.pipe(client)
 }
 
-export async function listenRelay(upstream, agent, signal) {
-  const gate = "/" + randomBytes(32).toString("base64url")
-  const base = upstream.pathname.replace(/\/+$/, "")
+export async function listenRelay(signal) {
   const sockets = new Set()
-  const lifetime = new AbortController()
+  let target
 
   function track(socket) {
     sockets.add(socket)
@@ -72,11 +70,11 @@ export async function listenRelay(upstream, agent, signal) {
     socket.once("close", () => sockets.delete(socket))
   }
 
-  function request(input, path, upgrade = false) {
+  function request(current, input, path, upgrade = false) {
     const headers = endToEnd(input.headers)
     // A browser's Referer can contain the local capability path.
     delete headers.referer
-    headers.host = upstream.host
+    headers.host = current.upstream.host
     if (upgrade) {
       headers.connection = "Upgrade"
       headers.upgrade = "websocket"
@@ -85,16 +83,19 @@ export async function listenRelay(upstream, agent, signal) {
       // DELETE for which ClientRequest would otherwise assume no request body.
       headers["transfer-encoding"] = input.headers["transfer-encoding"]
     }
-    return https.request(upstream, { agent, method: input.method, path, headers, signal: lifetime.signal })
+    return https.request(current.upstream, {
+      agent: current.agent, method: input.method, path, headers, signal: current.lifetime.signal,
+    })
   }
 
   const server = http.createServer((input, output) => {
-    const path = upstreamPath(input.url, gate, base)
+    const current = target
+    const path = current && upstreamPath(input.url, current.gate, current.base)
     if (!path) {
       output.writeHead(403).end()
       return
     }
-    const outgoing = request(input, path)
+    const outgoing = request(current, input, path)
     outgoing.on("error", () => {
       if (output.headersSent) output.destroy()
       else if (!output.destroyed) output.writeHead(502).end()
@@ -108,12 +109,13 @@ export async function listenRelay(upstream, agent, signal) {
   })
 
   server.on("upgrade", (input, client, head) => {
-    const path = upstreamPath(input.url, gate, base)
+    const current = target
+    const path = current && upstreamPath(input.url, current.gate, current.base)
     if (!path) return rejectUpgrade(client, 403)
     if (input.method !== "GET" || input.headers.upgrade?.toLowerCase() !== "websocket") {
       return rejectUpgrade(client, 400)
     }
-    const outgoing = request(input, path, true)
+    const outgoing = request(current, input, path, true)
     client.once("close", () => outgoing.destroy())
     outgoing.on("error", () => {
       if (!client.destroyed && !client.writableEnded) rejectUpgrade(client, 502)
@@ -144,17 +146,46 @@ export async function listenRelay(upstream, agent, signal) {
 
   server.on("connection", track)
 
-  const close = () => {
-    lifetime.abort()
-    server.close()
+  function stopSockets() {
+    target?.lifetime.abort()
+    target?.agent.destroy()
+    target = undefined
     for (const socket of sockets) socket.destroy()
   }
+
+  const close = () => {
+    stopSockets()
+    if (server.listening) server.close()
+  }
+
+  const attach = (upstream, agent, fingerprint) => {
+    stopSockets()
+    target = {
+      upstream, agent, fingerprint,
+      gate: "/" + randomBytes(32).toString("base64url"),
+      base: upstream.pathname.replace(/\/+$/, ""),
+      lifetime: new AbortController(),
+    }
+  }
+
   try {
     signal.throwIfAborted()
     const ready = once(server, "listening", { signal })
-    server.listen({ host: "127.0.0.1", port: 0, signal: lifetime.signal })
+    server.listen({ host: "127.0.0.1", port: 0 })
     await ready
-    return { url: `http://127.0.0.1:${server.address().port}${gate}`, close }
+    const port = server.address().port
+    return {
+      attach,
+      retire: stopSockets,
+      close,
+      get active() {
+        return Boolean(target)
+      },
+      uses: (fingerprint) => target?.fingerprint === fingerprint,
+      get url() {
+        return target ? `http://127.0.0.1:${port}${target.gate}` : undefined
+      },
+    }
   } catch (error) {
     close()
     throw error
