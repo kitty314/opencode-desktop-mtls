@@ -91,7 +91,7 @@ function ConnectionDialog(props) {
             value={link()} onInput={setLink} autofocus disabled={busy()} onSubmit={save} />
         </Show>
         <div>
-          <ui.TextInput label="mTLS 客户端证书" value={certPath()} placeholder=".p12 / .pfx" disabled onInput={() => {}} />
+          <ui.TextInput label="mTLS 客户端证书" value={certPath()} placeholder=".p12 / .pfx" disabled onInput={() => { }} />
           <ui.Button disabled={busy()} onClick={pick}>选择文件…</ui.Button>
         </div>
         {/* Masks mark saved values; the inputs are not filled with plaintext. */}
@@ -154,8 +154,10 @@ export function setup(ctx) {
         <ui.Menu label="mTLS 服务器操作" items={[
           { label: "重试连接", onSelect: () => void retry(id) },
           { label: "编辑连接", onSelect: () => void edit(id) },
-          { label: "清除证书口令", disabled: !current()?.remembered,
-            onSelect: () => void api.forget({ id }).catch(notify) },
+          {
+            label: "清除证书口令", disabled: !current()?.remembered,
+            onSelect: () => void api.forget({ id }).catch(notify)
+          },
           { label: "删除服务器", onSelect: () => void host.remove().catch(notify) },
         ]} />
       </ui.SettingsRow>

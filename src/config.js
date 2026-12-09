@@ -31,7 +31,7 @@ export function configuration(input) {
     url.pathname = url.pathname.slice(0, -route.length) || "/"
   }
   if (!/^https:\/\//i.test(url.href) || url.protocol !== "https:" || url.username || url.password ||
-      /[?#\\]/.test(address)) {
+    /[?#\\]/.test(address)) {
     throw new ConnectionError("服务器地址必须是 HTTPS，可包含路径，但不能包含凭据、查询参数或片段。")
   }
   if (!isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
