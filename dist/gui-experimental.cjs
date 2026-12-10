@@ -611,7 +611,9 @@ async function probeRelay(config, credentials, signal) {
       secureContext,
       rejectUnauthorized: true,
       keepAlive: true,
-      proxyEnv: process.env
+      proxyEnv: Object.fromEntries(
+        ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"].filter((key) => process.env[key] !== void 0).map((key) => [key, process.env[key]])
+      )
     });
     if (config.pairing) {
       credentials.password = await redeem(upstream, config.pairing.code, agent, signal);

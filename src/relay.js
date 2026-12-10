@@ -102,7 +102,11 @@ export async function probeRelay(config, credentials, signal) {
       secureContext,
       rejectUnauthorized: true,
       keepAlive: true,
-      proxyEnv: process.env,
+      proxyEnv: Object.fromEntries(
+        ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"]
+          .filter((key) => process.env[key] !== undefined)
+          .map((key) => [key, process.env[key]]),
+      ),
     })
     if (config.pairing) {
       // The token is the server password for this connection. Store it in the
