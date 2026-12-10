@@ -38,3 +38,5 @@
 | **非 ASCII 密码在探测和正式请求中编码不同。** [插件用 UTF-8](src/relay.js#L113-L116)，[Desktop 用 `btoa`](https://github.com/anomalyco/opencode/blob/v2.4.4/packages/app/src/runtime/server/api.ts#L5-L7)。 | 已核对：带重音字符时两边产生不同认证头，中文会让 `btoa` 抛出 `InvalidCharacterError`。应统一编码；宿主修复前，插件应在保存前明确提示不兼容的密码。 |
 
 **验证范围：**运行了 19 项不需生成证书的现有测试，全部通过；另外核对了上述多窗口、取消和字符编码行为。未运行真实 Electron 或依赖临时证书的传输集成组，工作区无修改。
+
+> **v2.5.1 复核（2026-12-10）：** 已用官方 `v2.5.1` SDK 加载现有 `dist/gui-experimental.cjs`，51 项测试全部通过；重定向与 Cookie 两项驳回理由未变。本文审查基线仍为 `v2.4.4`。
