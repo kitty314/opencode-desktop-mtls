@@ -40,7 +40,9 @@ const Mtls = gui$1.Ipc.define({
     save: {
       input: effect.Schema.Struct({
         // The URL the edit dialog opened from; the stored identity is always the URL.
-        ...fields,
+        name: optionalText,
+        url: effect.Schema.String,
+        certPath: optionalText,
         id: optionalText,
         passphrase: optionalText,
         password: optionalText
@@ -62,8 +64,8 @@ function publicError(error) {
   return error instanceof ConnectionError ? error : new ConnectionError("连接操作失败，请重试。");
 }
 const CODE = /^[A-Za-z0-9_-]+$/;
-function configuration(input) {
-  const address = input.url.trim();
+function serverAddress(input) {
+  const address = input.trim();
   let url;
   try {
     url = new URL(address);
@@ -79,14 +81,22 @@ function configuration(input) {
   if (!/^https:\/\//i.test(url.href) || url.protocol !== "https:" || url.username || url.password || /[?#\\]/.test(address)) {
     throw new ConnectionError("服务器地址必须是 HTTPS，可包含路径，但不能包含凭据、查询参数或片段。");
   }
-  if (!node_path.isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
+  return {
+    url: url.href.replace(/\/+$/, ""),
+    host: url.host,
+    ...pairing && { pairing: { code: pairing } }
+  };
+}
+function configuration(input) {
+  const target = serverAddress(input.url);
+  if (typeof input.certPath !== "string" || !node_path.isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
     throw new ConnectionError("请选择 .p12 或 .pfx 客户端证书文件。");
   }
   return {
-    name: input.name.trim() || url.host,
-    url: url.href.replace(/\/+$/, ""),
+    name: (input.name ?? "").trim() || target.host,
+    url: target.url,
     certPath: input.certPath,
-    ...pairing && { pairing: { code: pairing } }
+    ...target.pairing && { pairing: target.pairing }
   };
 }
 class Connections {
@@ -184,17 +194,22 @@ class Connections {
     this.timers.set(id2, timer);
   }
   async save(input, caller) {
-    let config;
+    let target;
     try {
-      config = configuration(input);
+      target = serverAddress(input.url);
     } catch (error) {
       throw publicError(error);
     }
-    return this.run(input.id ? [input.id, config.url] : config.url, caller, async (signal) => {
+    return this.run(input.id ? [input.id, target.url] : target.url, caller, async (signal) => {
       const original = input.id === void 0 ? void 0 : this.records.find((item) => item.url === input.id);
       if (input.id !== void 0 && !original) {
         throw new ConnectionError("此服务器已被删除，请重新打开设置。");
       }
+      const config = configuration({
+        ...input,
+        name: input.name ?? original?.name,
+        certPath: input.certPath ?? original?.certPath
+      });
       const replace = original && original.url !== config.url ? original.url : void 0;
       await this.activate(config, original, input, signal, replace);
       return config.url;
@@ -706,11 +721,12 @@ function message(error) {
 function ConnectionDialog(props) {
   const ui = props.ctx.ui;
   const initial = props.item;
-  const [name, setName] = solidJs.createSignal(initial?.name ?? "");
+  const [name, setName] = solidJs.createSignal();
   const [method, setMethod] = solidJs.createSignal(initial ? "password" : "link");
   const [link, setLink] = solidJs.createSignal("");
   const [url, setUrl] = solidJs.createSignal(initial?.url ?? "");
-  const [certPath, setCertPath] = solidJs.createSignal(initial?.certPath ?? "");
+  const [certPath, setCertPath] = solidJs.createSignal();
+  const currentCert = () => certPath() ?? initial?.certPath ?? "";
   const [passphrase, setPassphrase] = solidJs.createSignal();
   const [password, setPassword] = solidJs.createSignal();
   const remembered = initial?.remembered ?? false;
@@ -740,7 +756,7 @@ function ConnectionDialog(props) {
     }
   }
   async function save() {
-    if (busy() || !certPath()) return;
+    if (busy() || !currentCert()) return;
     const value = target();
     if (!value) return;
     setBusy(true);
@@ -750,9 +766,13 @@ function ConnectionDialog(props) {
         ...initial && {
           id: initial.id
         },
-        name: name(),
+        ...name() !== void 0 && {
+          name: name()
+        },
         url: value,
-        certPath: certPath(),
+        ...certPath() !== void 0 && {
+          certPath: certPath()
+        },
         ...passphrase() !== void 0 && {
           passphrase: passphrase()
         },
@@ -782,7 +802,7 @@ function ConnectionDialog(props) {
           return busy();
         },
         get disabled() {
-          return !certPath() || !target();
+          return !currentCert() || !target();
         },
         onClick: save,
         children: "保存"
@@ -794,7 +814,7 @@ function ConnectionDialog(props) {
         label: "服务器名称（可选）",
         placeholder: "Localhost",
         get value() {
-          return name();
+          return name() ?? initial?.name ?? "";
         },
         onInput: setName,
         get disabled() {
@@ -854,7 +874,7 @@ function ConnectionDialog(props) {
       web.insert(_el$2, web.createComponent(ui.TextInput, {
         label: "mTLS 客户端证书",
         get value() {
-          return certPath();
+          return currentCert();
         },
         placeholder: ".p12 / .pfx",
         disabled: true,

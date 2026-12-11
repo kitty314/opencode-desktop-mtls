@@ -1,4 +1,4 @@
-import { configuration, ConnectionError, publicError } from "./config.js"
+import { configuration, ConnectionError, publicError, serverAddress } from "./config.js"
 
 // The store is synchronous. All slow work happens before the single write and
 // endpoint swap; operations on one entry are ordered across all desktop windows.
@@ -111,22 +111,28 @@ export class Connections {
   }
 
   async save(input, caller) {
-    let config
+    let target
     try {
-      config = configuration(input)
+      target = serverAddress(input.url)
     } catch (error) {
       throw publicError(error)
     }
     // The edit dialog's original URL identifies the queues and, when the URL
     // changes, the entry to replace. It is never persisted as a separate id.
-    return this.run(input.id ? [input.id, config.url] : config.url, caller, async (signal) => {
+    return this.run(input.id ? [input.id, target.url] : target.url, caller, async (signal) => {
       const original = input.id === undefined
         ? undefined
         : this.records.find((item) => item.url === input.id)
       if (input.id !== undefined && !original) {
         throw new ConnectionError("此服务器已被删除，请重新打开设置。")
       }
-      // Adding uses only this form; an edit reuses the entry the dialog came from.
+      // An edit sends only the fields the dialog changed. Read the latest record
+      // inside the queue so a stale form cannot overwrite another window's work.
+      const config = configuration({
+        ...input,
+        name: input.name ?? original?.name,
+        certPath: input.certPath ?? original?.certPath,
+      })
       const replace = original && original.url !== config.url ? original.url : undefined
       await this.activate(config, original, input, signal, replace)
       return config.url

@@ -14,8 +14,8 @@ export function publicError(error) {
 
 const CODE = /^[A-Za-z0-9_-]+$/
 
-export function configuration(input) {
-  const address = input.url.trim()
+export function serverAddress(input) {
+  const address = input.trim()
   let url
   try {
     url = new URL(address)
@@ -34,13 +34,22 @@ export function configuration(input) {
     /[?#\\]/.test(address)) {
     throw new ConnectionError("服务器地址必须是 HTTPS，可包含路径，但不能包含凭据、查询参数或片段。")
   }
-  if (!isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
+  return {
+    url: url.href.replace(/\/+$/, ""),
+    host: url.host,
+    ...(pairing && { pairing: { code: pairing } }),
+  }
+}
+
+export function configuration(input) {
+  const target = serverAddress(input.url)
+  if (typeof input.certPath !== "string" || !isAbsolute(input.certPath) || !/\.(p12|pfx)$/i.test(input.certPath)) {
     throw new ConnectionError("请选择 .p12 或 .pfx 客户端证书文件。")
   }
   return {
-    name: input.name.trim() || url.host,
-    url: url.href.replace(/\/+$/, ""),
+    name: (input.name ?? "").trim() || target.host,
+    url: target.url,
     certPath: input.certPath,
-    ...(pairing && { pairing: { code: pairing } }),
+    ...(target.pairing && { pairing: target.pairing }),
   }
 }

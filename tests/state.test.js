@@ -686,6 +686,62 @@ test("multi-window operations do not lose other records or resurrect a removed s
   assert.deepEqual(service.snapshot().map((record) => record.id), [two])
 })
 
+test("a stale name edit keeps the certificate changed in another window", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://private.example/code"
+  const nextCert = resolve("work2.p12")
+  await service.save({ ...input, url, password: "remote secret" })
+  const before = service.snapshot()[0].http.url
+  await service.save({ ...input, id: url, url, certPath: nextCert })
+  const current = service.snapshot()[0].http.url
+  const gate = f.relays[0].gate
+  assert.notEqual(current, before)
+  assert.equal(f.storage.value[0].certPath, nextCert)
+  assert.equal(f.relays[0].certPath, nextCert)
+
+  await service.save({ id: url, url, name: "旧窗口改名" })
+  assert.equal(f.storage.value[0].certPath, nextCert)
+  assert.equal(f.storage.value[0].name, "旧窗口改名")
+  assert.equal(f.relays[0].certPath, nextCert)
+  assert.equal(f.relays[0].gate, gate)
+  assert.equal(service.snapshot()[0].http.url, current)
+})
+
+test("a URL edit merges the latest name and certificate", async () => {
+  const f = fixture()
+  const service = f.start()
+  const one = "https://one.example/code"
+  const two = "https://two.example/code"
+  const nextCert = resolve("work2.p12")
+  await service.save({ ...input, url: one, name: "旧名称", password: "remote secret" })
+  await service.save({ ...input, id: one, url: one, certPath: nextCert, name: "新名称" })
+  await service.save({ id: one, url: two })
+  assert.equal(f.storage.value.length, 1)
+  assert.equal(f.storage.value[0].url, two)
+  assert.equal(f.storage.value[0].name, "新名称")
+  assert.equal(f.storage.value[0].certPath, nextCert)
+  assert.equal(f.storage.value[0].password, "remote secret")
+})
+
+test("adding without a name uses the server host", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://work.example/code"
+  await service.save({ url, certPath: resolve("work.p12"), passphrase: "cert secret" })
+  assert.equal(f.storage.value[0].name, "work.example")
+})
+
+test("clearing a name on edit falls back to the server host", async () => {
+  const f = fixture()
+  const service = f.start()
+  const url = "https://work.example/code"
+  await service.save({ ...input, url, name: "旧名称" })
+  await service.save({ id: url, url, name: "" })
+  assert.equal(f.storage.value[0].name, "work.example")
+  assert.equal(f.storage.value[0].certPath, input.certPath)
+})
+
 test("disabling during a pending save closes the unpublished relay and prevents persistence", async () => {
   const f = fixture()
   const started = Promise.withResolvers()

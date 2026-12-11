@@ -24,7 +24,8 @@ export const Mtls = Ipc.define({
     save: {
       input: Schema.Struct({
         // The URL the edit dialog opened from; the stored identity is always the URL.
-        ...fields, id: optionalText, passphrase: optionalText, password: optionalText,
+        name: optionalText, url: Schema.String, certPath: optionalText,
+        id: optionalText, passphrase: optionalText, password: optionalText,
       }),
       output: Schema.String,
     },

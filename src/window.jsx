@@ -9,13 +9,14 @@ function message(error) {
 function ConnectionDialog(props) {
   const ui = props.ctx.ui
   const initial = props.item
-  const [name, setName] = createSignal(initial?.name ?? "")
+  const [name, setName] = createSignal()
   // Certificate passphrase failures also use the "auth" state, so editing must
   // start in password mode; pairing remains one click away.
   const [method, setMethod] = createSignal(initial ? "password" : "link")
   const [link, setLink] = createSignal("")
   const [url, setUrl] = createSignal(initial?.url ?? "")
-  const [certPath, setCertPath] = createSignal(initial?.certPath ?? "")
+  const [certPath, setCertPath] = createSignal()
+  const currentCert = () => certPath() ?? initial?.certPath ?? ""
   // Undefined means unchanged. An explicitly emptied input means an empty value.
   const [passphrase, setPassphrase] = createSignal()
   const [password, setPassword] = createSignal()
@@ -47,7 +48,7 @@ function ConnectionDialog(props) {
   }
 
   async function save() {
-    if (busy() || !certPath()) return
+    if (busy() || !currentCert()) return
     const value = target()
     if (!value) return
     setBusy(true)
@@ -55,7 +56,9 @@ function ConnectionDialog(props) {
     try {
       await props.api.save({
         ...(initial && { id: initial.id }),
-        name: name(), url: value, certPath: certPath(),
+        ...(name() !== undefined && { name: name() }),
+        url: value,
+        ...(certPath() !== undefined && { certPath: certPath() }),
         ...(passphrase() !== undefined && { passphrase: passphrase() }),
         ...(password() !== undefined && { password: password() }),
       }, options)
@@ -71,12 +74,12 @@ function ConnectionDialog(props) {
   return (
     <ui.Dialog title={initial ? "编辑 mTLS 服务器" : "添加 mTLS 服务器"} footer={<>
       <ui.Button onClick={props.dialog.close}>取消</ui.Button>
-      <ui.Button variant="contrast" busy={busy()} disabled={!certPath() || !target()} onClick={save}>
+      <ui.Button variant="contrast" busy={busy()} disabled={!currentCert() || !target()} onClick={save}>
         保存
       </ui.Button>
     </>}>
       <div style={{ display: "grid", gap: "12px" }}>
-        <ui.TextInput label="服务器名称（可选）" placeholder="Localhost" value={name()} onInput={setName} disabled={busy()} />
+        <ui.TextInput label="服务器名称（可选）" placeholder="Localhost" value={name() ?? initial?.name ?? ""} onInput={setName} disabled={busy()} />
         <Show when={method() === "link"} fallback={<>
           <ui.TextInput label="服务器 URL" type="url" placeholder="https://localhost:4096"
             value={url()} onInput={setUrl} autofocus disabled={busy()} />
@@ -91,7 +94,7 @@ function ConnectionDialog(props) {
             value={link()} onInput={setLink} autofocus disabled={busy()} onSubmit={save} />
         </Show>
         <div>
-          <ui.TextInput label="mTLS 客户端证书" value={certPath()} placeholder=".p12 / .pfx" disabled onInput={() => { }} />
+          <ui.TextInput label="mTLS 客户端证书" value={currentCert()} placeholder=".p12 / .pfx" disabled onInput={() => { }} />
           <ui.Button disabled={busy()} onClick={pick}>选择文件…</ui.Button>
         </div>
         {/* Masks mark saved values; the inputs are not filled with plaintext. */}
