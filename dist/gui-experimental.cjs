@@ -99,6 +99,17 @@ function configuration(input) {
     ...target.pairing && { pairing: target.pairing }
   };
 }
+async function abortable(task, signal) {
+  signal.throwIfAborted();
+  const canceled = Promise.withResolvers();
+  const abort = () => canceled.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([task(), canceled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
 class Connections {
   constructor({ store, vault, open, listen, changed, retireMs = 3e4 }) {
     this.store = store;
@@ -258,7 +269,7 @@ class Connections {
     let passphrase = input?.passphrase;
     let rotate = false;
     if (passphrase === void 0 && saved) {
-      const decrypted = await this.vault.decrypt(saved);
+      const decrypted = await abortable(() => this.vault.decrypt(saved), signal);
       passphrase = decrypted.result;
       rotate = decrypted.shouldReEncrypt;
     }
@@ -281,7 +292,7 @@ class Connections {
       signal.throwIfAborted();
       let ciphertext;
       if (saved && input?.passphrase === void 0 && !rotate) ciphertext = saved;
-      else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase);
+      else if (credentials.passphrase || rotate) ciphertext = await abortable(() => this.vault.encrypt(credentials.passphrase), signal);
       signal.throwIfAborted();
       const finalPassword = credentials.password || void 0;
       const current = this.listeners.get(id2);

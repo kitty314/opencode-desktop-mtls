@@ -84,6 +84,20 @@ function fixture(retireMs = 30_000) {
   return { storage, key, vault, relays, open, listen, start }
 }
 
+async function immediate(promise) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("操作被阻塞")), 200)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 test("configuration pins HTTPS and stores only normalized metadata", () => {
   const config = { ...input, name: " ", url: " https://code.example:9443/tenant/ ", certPath: resolve("TEAM.PFX") }
   assert.deepEqual(configuration(config), {
@@ -856,4 +870,137 @@ test("canceling while the keychain is open leaves the current relay", async () =
   answer.resolve(Buffer.from("late"))
   await assert.rejects(pending)
   assert.deepEqual(f.storage.value, before)
+})
+
+test("removing a server does not wait for a canceled keychain encryption", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.encryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const caller = new AbortController()
+  const pending = service.save({ ...input, id, name: "改名" }, caller.signal)
+  await prompt.promise
+  caller.abort()
+  await immediate(service.remove(id))
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].retired, true)
+  answer.resolve(Buffer.from("late"))
+  await assert.rejects(pending)
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].active, false)
+  assert.equal(f.relays[0].retired, true)
+})
+
+test("removing a server does not wait for a canceled keychain decryption", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.decryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const caller = new AbortController()
+  const pending = service.save({ ...input, id, passphrase: undefined, name: "改名" }, caller.signal)
+  await prompt.promise
+  caller.abort()
+  await immediate(service.remove(id))
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].retired, true)
+  answer.resolve({ result: input.passphrase, shouldReEncrypt: false })
+  await assert.rejects(pending)
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].active, false)
+})
+
+test("a queued removal does not wait for a canceled keychain save", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.encryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const caller = new AbortController()
+  const pending = service.save({ ...input, id, name: "改名" }, caller.signal)
+  await prompt.promise
+  const removing = service.remove(id)
+  caller.abort()
+  await immediate(removing)
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].retired, true)
+  answer.resolve(Buffer.from("late"))
+  await assert.rejects(pending)
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].active, false)
+})
+
+test("canceling a queued save does not let a later removal bypass the running save", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.encryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const first = service.save({ ...input, id, name: "先保存" })
+  await prompt.promise
+  const caller = new AbortController()
+  const queued = service.save({ ...input, id, name: "排队" }, caller.signal)
+  caller.abort()
+  const removing = service.remove(id)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(f.storage.value.length, 1)
+  assert.equal(f.relays[0].retired, false)
+  answer.resolve(Buffer.from("late"))
+  const results = await Promise.allSettled([first, queued, removing])
+  assert.equal(results[0].status, "fulfilled")
+  assert.equal(results[1].status, "rejected")
+  assert.equal(results[2].status, "fulfilled")
+  assert.deepEqual(f.storage.value, [])
+  assert.equal(f.relays[0].retired, true)
+})
+
+test("a late keychain result does not overwrite a re-added connection", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const encrypt = f.key.encryptStringAsync
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.encryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const caller = new AbortController()
+  const pending = service.save({ ...input, id, name: "旧改名" }, caller.signal)
+  await prompt.promise
+  caller.abort()
+  await immediate(service.remove(id))
+  assert.deepEqual(f.storage.value, [])
+  f.key.encryptStringAsync = encrypt
+  await service.save({ ...input, url: id, name: "新连接" })
+  assert.equal(f.storage.value.length, 1)
+  assert.equal(f.storage.value[0].name, "新连接")
+  assert.equal(f.relays[0].active, true)
+  answer.resolve(Buffer.from("late"))
+  await assert.rejects(pending)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(f.storage.value[0].name, "新连接")
+  assert.equal(f.relays[0].active, true)
+  assert.equal(service.snapshot()[0].state, "ready")
+})
+
+test("canceling a keychain-blocked reconnect does not block the next save", async () => {
+  const f = fixture()
+  const service = f.start()
+  const id = await service.save(input)
+  const decrypt = f.key.decryptStringAsync
+  const prompt = Promise.withResolvers(), answer = Promise.withResolvers()
+  f.key.decryptStringAsync = () => { prompt.resolve(); return answer.promise }
+  const caller = new AbortController()
+  const reconnecting = service.reconnect(id, caller.signal)
+  await prompt.promise
+  caller.abort()
+  f.key.decryptStringAsync = decrypt
+  await immediate(service.save({ ...input, id, name: "新名称" }))
+  assert.equal(f.storage.value[0].name, "新名称")
+  assert.equal(service.snapshot()[0].state, "ready")
+  assert.equal(f.relays[0].active, true)
+  answer.resolve({ result: input.passphrase, shouldReEncrypt: false })
+  await assert.rejects(reconnecting)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(f.storage.value[0].name, "新名称")
+  assert.equal(service.snapshot()[0].state, "ready")
+  assert.equal(f.relays[0].active, true)
 })

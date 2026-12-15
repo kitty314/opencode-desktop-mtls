@@ -1,5 +1,17 @@
 import { configuration, ConnectionError, publicError, serverAddress } from "./config.js"
 
+async function abortable(task, signal) {
+  signal.throwIfAborted()
+  const canceled = Promise.withResolvers()
+  const abort = () => canceled.reject(signal.reason)
+  signal.addEventListener("abort", abort, { once: true })
+  try {
+    return await Promise.race([task(), canceled.promise])
+  } finally {
+    signal.removeEventListener("abort", abort)
+  }
+}
+
 // The store is synchronous. All slow work happens before the single write and
 // endpoint swap; operations on one entry are ordered across all desktop windows.
 export class Connections {
@@ -192,7 +204,7 @@ export class Connections {
     // A remembered passphrase also applies when the certificate file changes.
     // A different passphrase is supplied by the dialog and replaces the ciphertext.
     if (passphrase === undefined && saved) {
-      const decrypted = await this.vault.decrypt(saved)
+      const decrypted = await abortable(() => this.vault.decrypt(saved), signal)
       passphrase = decrypted.result
       rotate = decrypted.shouldReEncrypt
     }
@@ -218,7 +230,7 @@ export class Connections {
       signal.throwIfAborted()
       let ciphertext
       if (saved && input?.passphrase === undefined && !rotate) ciphertext = saved
-      else if (credentials.passphrase || rotate) ciphertext = await this.vault.encrypt(credentials.passphrase)
+      else if (credentials.passphrase || rotate) ciphertext = await abortable(() => this.vault.encrypt(credentials.passphrase), signal)
       signal.throwIfAborted()
       const finalPassword = credentials.password || undefined
       // Read the listener only after the keychain settled. A retired timer may
