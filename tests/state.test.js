@@ -36,7 +36,8 @@ function fixture(retireMs = 30_000) {
     if (credentials.passphrase !== expected) throw new ConnectionError("证书口令错误", "auth")
     if (config.pairing) {
       if (config.pairing.code !== "pair-code") throw new ConnectionError("配对链接已失效", "auth")
-      credentials.password = "paired token"
+      config.pairing.token ??= "paired token"
+      credentials.password = config.pairing.token
     }
     if (config.url.includes("private") && credentials.password !== "remote secret") {
       throw new ConnectionError("拒绝认证", "auth")
@@ -270,6 +271,83 @@ test("replaces a saved non-ASCII password with the pairing token", async () => {
   assert.doesNotMatch(JSON.stringify(record), /中文/)
   assert.equal(service.snapshot()[0].http.password, "paired token")
   assert.equal(service.snapshot()[0].state, "ready")
+})
+
+test("a redeemed pairing token is reused after a failed probe", async () => {
+  const f = fixture()
+  let redeemed = 0
+  let fail = true
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing && !config.pairing.token) {
+      redeemed++
+      config.pairing.token = "paired token"
+    }
+    if (config.pairing) credentials.password = config.pairing.token
+    if (fail) {
+      fail = false
+      throw new ConnectionError("网络失败")
+    }
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const link = "https://paired.example/tenant/auth/connect/pair-code"
+  await assert.rejects(service.save({ ...input, url: link }), /网络失败/)
+  assert.equal(redeemed, 1)
+  await service.save({ ...input, url: link })
+  assert.equal(redeemed, 1)
+  assert.equal(f.storage.value[0].password, "paired token")
+})
+
+test("a redeemed pairing token is reused after a keychain failure", async () => {
+  const f = fixture()
+  let redeemed = 0
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing && !config.pairing.token) {
+      redeemed++
+      config.pairing.token = "paired token"
+    }
+    if (config.pairing) credentials.password = config.pairing.token
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const encrypt = f.key.encryptStringAsync
+  let fail = true
+  f.key.encryptStringAsync = async (...args) => {
+    if (fail) {
+      fail = false
+      throw new Error("keychain")
+    }
+    return encrypt(...args)
+  }
+  const link = "https://paired.example/tenant/auth/connect/pair-code"
+  await assert.rejects(service.save({ ...input, url: link }), /系统密钥库/)
+  assert.equal(redeemed, 1)
+  await service.save({ ...input, url: link })
+  assert.equal(redeemed, 1)
+  assert.equal(f.storage.value[0].password, "paired token")
+  assert.ok(f.storage.value[0].ciphertext)
+})
+
+test("a saved pairing token is removed from the retry cache", async () => {
+  const f = fixture()
+  let redeemed = 0
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing && !config.pairing.token) {
+      redeemed++
+      config.pairing.token = "paired token"
+    }
+    if (config.pairing) credentials.password = config.pairing.token
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const link = "https://paired.example/tenant/auth/connect/pair-code"
+  await service.save({ ...input, url: link })
+  assert.equal(redeemed, 1)
+  await service.save({ ...input, url: link })
+  assert.equal(redeemed, 2)
 })
 
 test("a locked keyring keeps the ciphertext and blocks saving a new passphrase", async () => {

@@ -245,6 +245,20 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     )
   })
 
+  it("reuses a redeemed pairing token without redeeming the code again", async () => {
+    const record = { ...config, pairing: { code: "pair-code" } }
+    const signal = new AbortController().signal
+    const first = await probeRelay(record, { passphrase: "test-only" }, signal)
+    first.discard()
+    assert.equal(record.pairing.token, "paired-token")
+    const connects = observed.filter((call) => call.url === "/tenant/auth/connect/pair-code").length
+    const second = await probeRelay(record, { passphrase: "test-only" }, signal)
+    second.discard()
+    assert.equal(observed.filter((call) => call.url === "/tenant/auth/connect/pair-code").length, connects)
+    assert.equal(observed.at(-1).url, "/tenant/api/info")
+    assert.equal(observed.at(-1).headers.authorization, paired)
+  })
+
   it("delivers SSE before the upstream ends and closes a live stream on disposal", { timeout: 8000 }, async () => {
     const relay = await start()
     try {

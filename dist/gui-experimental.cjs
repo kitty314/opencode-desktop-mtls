@@ -112,6 +112,7 @@ class Connections {
     this.listeners = /* @__PURE__ */ new Map();
     this.timers = /* @__PURE__ */ new Map();
     this.pending = /* @__PURE__ */ new Map();
+    this.pairingTokens = /* @__PURE__ */ new Map();
     this.lifetime = new AbortController();
   }
   snapshot() {
@@ -263,7 +264,13 @@ class Connections {
     }
     const credentials = { passphrase: passphrase ?? cached ?? "", password };
     signal.throwIfAborted();
-    const probe2 = await this.open(config, credentials, signal);
+    if (config.pairing) config.pairing.token ??= this.pairingTokens.get(config.pairing.code);
+    let probe2;
+    try {
+      probe2 = await this.open(config, credentials, signal);
+    } finally {
+      if (config.pairing?.token) this.pairingTokens.set(config.pairing.code, config.pairing.token);
+    }
     let listener, created = false, reuse = false;
     const discard = () => {
       probe2.discard();
@@ -297,6 +304,7 @@ class Connections {
           ...finalPassword && { password: finalPassword }
         }, replace);
       }
+      if (config.pairing) this.pairingTokens.delete(config.pairing.code);
     } catch (error) {
       discard();
       throw error;
@@ -340,6 +348,7 @@ class Connections {
     for (const relay of this.listeners.values()) relay.close();
     this.listeners.clear();
     this.sessions.clear();
+    this.pairingTokens.clear();
   }
 }
 function upstreamPath(target, gate, base) {
@@ -631,7 +640,8 @@ async function probeRelay(config, credentials, signal) {
       )
     });
     if (config.pairing) {
-      credentials.password = await redeem(upstream, config.pairing.code, agent, signal);
+      config.pairing.token ??= await redeem(upstream, config.pairing.code, agent, signal);
+      credentials.password = config.pairing.token;
       signal.throwIfAborted();
     }
     const authorization = credentials.password ? "Basic " + Buffer.from(`opencode:${credentials.password}`).toString("base64") : void 0;

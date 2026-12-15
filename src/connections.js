@@ -17,6 +17,8 @@ export class Connections {
     this.listeners = new Map()
     this.timers = new Map()
     this.pending = new Map()
+    // A spent pairing code can still be retried locally after a failed save.
+    this.pairingTokens = new Map()
     this.lifetime = new AbortController()
   }
 
@@ -198,7 +200,13 @@ export class Connections {
     signal.throwIfAborted()
     // Probe before touching a listener: a failed keychain or write must leave
     // the endpoint the host is already using unchanged.
-    const probe = await this.open(config, credentials, signal)
+    if (config.pairing) config.pairing.token ??= this.pairingTokens.get(config.pairing.code)
+    let probe
+    try {
+      probe = await this.open(config, credentials, signal)
+    } finally {
+      if (config.pairing?.token) this.pairingTokens.set(config.pairing.code, config.pairing.token)
+    }
     let listener, created = false, reuse = false
     const discard = () => {
       probe.discard()
@@ -236,6 +244,7 @@ export class Connections {
           ...(finalPassword && { password: finalPassword }),
         }, replace)
       }
+      if (config.pairing) this.pairingTokens.delete(config.pairing.code)
     } catch (error) {
       discard()
       throw error
@@ -283,5 +292,6 @@ export class Connections {
     for (const relay of this.listeners.values()) relay.close()
     this.listeners.clear()
     this.sessions.clear()
+    this.pairingTokens.clear()
   }
 }

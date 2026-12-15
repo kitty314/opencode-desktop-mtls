@@ -111,7 +111,8 @@ export async function probeRelay(config, credentials, signal) {
     if (config.pairing) {
       // The token is the server password for this connection. Store it in the
       // credentials the caller persists after the probe succeeds.
-      credentials.password = await redeem(upstream, config.pairing.code, agent, signal)
+      config.pairing.token ??= await redeem(upstream, config.pairing.code, agent, signal)
+      credentials.password = config.pairing.token
       signal.throwIfAborted()
     }
     const authorization = credentials.password
