@@ -5,6 +5,26 @@ import { createSecureContext } from "node:tls"
 import { isUnauthorizedError, OpenCode } from "@opencode/client"
 import { ConnectionError } from "./config.js"
 
+function relayAgent(options) {
+  const agent = new https.Agent(options)
+  const pending = new Set()
+  const { createConnection, destroy } = agent
+  agent.createConnection = function (...args) {
+    const socket = createConnection.apply(this, args)
+    if (socket) {
+      pending.add(socket)
+      socket.once("close", () => pending.delete(socket))
+    }
+    return socket
+  }
+  agent.destroy = function () {
+    for (const socket of pending) socket.destroy()
+    pending.clear()
+    destroy.call(this)
+  }
+  return agent
+}
+
 async function certificate(path, passphrase, signal) {
   let pfx
   try {
@@ -30,11 +50,18 @@ async function certificate(path, passphrase, signal) {
 // probe and a pairing exchange use the exact TLS agent and proxy policy.
 function transport(agent, onStatus) {
   return async (url, init) => {
+    const signal = init.signal
+    signal?.throwIfAborted()
     const request = https.request(url, {
-      agent, method: init.method, headers: Object.fromEntries(init.headers), signal: init.signal,
+      agent, method: init.method, headers: Object.fromEntries(init.headers), signal,
     })
+    let abort
     try {
       const response = await new Promise((resolve, reject) => {
+        if (signal) {
+          abort = () => reject(signal.reason)
+          signal.addEventListener("abort", abort, { once: true })
+        }
         request.on("error", reject) // Aborting can also emit after the response headers.
         request.once("response", resolve)
         request.end()
@@ -52,6 +79,7 @@ function transport(agent, onStatus) {
         headers: { "content-type": response.headers["content-type"] ?? "" },
       })
     } finally {
+      if (abort) signal?.removeEventListener("abort", abort)
       request.destroy()
     }
   }
@@ -78,7 +106,7 @@ async function probe(upstream, agent, authorization, signal) {
     fetch: transport(agent, (code) => { status = code }),
   })
   try {
-    const info = await api.server.info({ signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) })
+    const info = await api.server.info({ signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
     if (typeof info?.version !== "string" || !info.version) throw new Error("missing server version")
   } catch {
     if (status === 401 || status === 403) {
@@ -98,7 +126,7 @@ export async function probeRelay(config, credentials, signal) {
   const { fingerprint, secureContext } = await certificate(config.certPath, passphrase, signal)
   let agent
   try {
-    agent = new https.Agent({
+    agent = relayAgent({
       secureContext,
       rejectUnauthorized: true,
       keepAlive: true,

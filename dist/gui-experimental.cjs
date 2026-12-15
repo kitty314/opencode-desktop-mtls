@@ -553,6 +553,25 @@ async function listenRelay(signal) {
     throw error;
   }
 }
+function relayAgent(options) {
+  const agent = new https.Agent(options);
+  const pending = /* @__PURE__ */ new Set();
+  const { createConnection, destroy } = agent;
+  agent.createConnection = function(...args) {
+    const socket = createConnection.apply(this, args);
+    if (socket) {
+      pending.add(socket);
+      socket.once("close", () => pending.delete(socket));
+    }
+    return socket;
+  };
+  agent.destroy = function() {
+    for (const socket of pending) socket.destroy();
+    pending.clear();
+    destroy.call(this);
+  };
+  return agent;
+}
 async function certificate(path, passphrase, signal) {
   let pfx;
   try {
@@ -575,14 +594,21 @@ async function certificate(path, passphrase, signal) {
 }
 function transport(agent, onStatus) {
   return async (url, init) => {
+    const signal = init.signal;
+    signal?.throwIfAborted();
     const request = https.request(url, {
       agent,
       method: init.method,
       headers: Object.fromEntries(init.headers),
-      signal: init.signal
+      signal
     });
+    let abort;
     try {
       const response = await new Promise((resolve, reject) => {
+        if (signal) {
+          abort = () => reject(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+        }
         request.on("error", reject);
         request.once("response", resolve);
         request.end();
@@ -600,6 +626,7 @@ function transport(agent, onStatus) {
         headers: { "content-type": response.headers["content-type"] ?? "" }
       });
     } finally {
+      if (abort) signal?.removeEventListener("abort", abort);
       request.destroy();
     }
   };
@@ -625,7 +652,7 @@ async function probe(upstream, agent, authorization, signal) {
     })
   });
   try {
-    const info = await api.server.info({ signal: AbortSignal.any([signal, AbortSignal.timeout(15e3)]) });
+    const info = await api.server.info({ signal: AbortSignal.any([signal, AbortSignal.timeout(3e4)]) });
     if (typeof info?.version !== "string" || !info.version) throw new Error("missing server version");
   } catch {
     if (status === 401 || status === 403) {
@@ -642,7 +669,7 @@ async function probeRelay(config, credentials, signal) {
   const { fingerprint, secureContext } = await certificate(config.certPath, passphrase, signal);
   let agent;
   try {
-    agent = new https.Agent({
+    agent = relayAgent({
       secureContext,
       rejectUnauthorized: true,
       keepAlive: true,

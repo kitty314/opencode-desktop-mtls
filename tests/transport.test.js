@@ -470,6 +470,49 @@ describe("local gateway requiring a client certificate", { skip: needsPki && "re
     }
   })
 
+  it("aborts a pending proxy CONNECT or TLS handshake when canceled", { timeout: 5000 }, async () => {
+    for (const established of [false, true]) {
+      const sockets = new Set()
+      const received = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      const proxy = net.createServer((socket) => {
+        sockets.add(socket)
+        let replied = false
+        socket.on("data", () => {
+          if (!established) return received.resolve()
+          if (!replied) {
+            replied = true
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+            return
+          }
+          received.resolve()
+        })
+        socket.once("close", () => {
+          sockets.delete(socket)
+          closed.resolve()
+        })
+        socket.on("error", () => {})
+      })
+      const proxyPort = await listen(proxy)
+      process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`
+      const controller = new AbortController()
+      try {
+        const pending = probeRelay(config, credentials, controller.signal)
+        await received.promise
+        const started = Date.now()
+        controller.abort()
+        await assert.rejects(pending, /HTTPS 连接测试失败/)
+        await closed.promise
+        assert.ok(Date.now() - started < 1000)
+        assert.equal(sockets.size, 0)
+      } finally {
+        delete process.env.HTTPS_PROXY
+        for (const socket of sockets) socket.destroy()
+        proxy.close()
+      }
+    }
+  })
+
   it("uses CONNECT for HTTPS_PROXY and bypasses it for NO_PROXY", async () => {
     const proxy = http.createServer()
     const tunnels = new Set()
