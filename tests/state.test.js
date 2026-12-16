@@ -364,6 +364,129 @@ test("a saved pairing token is removed from the retry cache", async () => {
   assert.equal(redeemed, 2)
 })
 
+test("a pairing token is not reused for another URL", async () => {
+  const one = "https://one.example/tenant"
+  for (const other of ["https://two.example/tenant", "https://one.example:9443/tenant", "https://one.example/other"]) {
+    const f = fixture()
+    const redeemed = []
+    let fail = true
+    const base = f.open
+    const open = async (config, credentials, signal) => {
+      if (config.pairing) {
+        if (!config.pairing.token) {
+          redeemed.push(config.url)
+          config.pairing.token = `token-${redeemed.length}`
+        }
+        credentials.password = config.pairing.token
+      }
+      if (fail) {
+        fail = false
+        throw new ConnectionError("网络失败")
+      }
+      return base(config, credentials, signal)
+    }
+    const service = f.start(open)
+    await assert.rejects(service.save({ ...input, url: `${one}/auth/connect/pair-code` }), /网络失败/)
+    await service.save({ ...input, url: `${other}/auth/connect/pair-code` })
+    assert.deepEqual(redeemed, [one, other])
+    assert.equal(f.storage.value[0].url, other)
+    assert.equal(f.storage.value[0].password, "token-2")
+  }
+})
+
+test("a new pairing code replaces the URL's cached token", async () => {
+  const f = fixture()
+  const redeemed = []
+  let fail = 3
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing) {
+      if (!config.pairing.token) {
+        redeemed.push(config.pairing.code)
+        config.pairing.token = `token-${config.pairing.code}`
+      }
+      credentials.password = config.pairing.token
+      if (fail > 0) {
+        fail--
+        throw new ConnectionError("网络失败")
+      }
+      return base({ ...config, pairing: { ...config.pairing, code: "pair-code" } }, credentials, signal)
+    }
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const url = "https://paired.example/tenant"
+  const first = `${url}/auth/connect/pair-code`
+  const second = `${url}/auth/connect/pair-two`
+  await assert.rejects(service.save({ ...input, url: first }), /网络失败/)
+  await assert.rejects(service.save({ ...input, url: second }), /网络失败/)
+  await assert.rejects(service.save({ ...input, url: second }), /网络失败/)
+  assert.deepEqual(redeemed, ["pair-code", "pair-two"])
+  await service.save({ ...input, url: first })
+  assert.deepEqual(redeemed, ["pair-code", "pair-two", "pair-code"])
+  assert.equal(f.storage.value[0].password, "token-pair-code")
+})
+
+test("closing during a pairing probe does not cache the token", async () => {
+  const f = fixture()
+  const tokenSet = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const open = async (config) => {
+    if (!config.pairing) throw new Error("unexpected")
+    config.pairing.token = "paired token"
+    tokenSet.resolve()
+    await release.promise
+    throw new ConnectionError("已关闭")
+  }
+  const service = f.start(open)
+  const saving = service.save({ ...input, url: "https://paired.example/tenant/auth/connect/pair-code" })
+  await tokenSet.promise
+  service.close()
+  release.resolve()
+  await assert.rejects(saving)
+  assert.equal(service.pairingTokens.size, 0)
+})
+
+test("saving the URL without pairing clears its cached pairing token", async () => {
+  const f = fixture()
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing) {
+      config.pairing.token = "paired token"
+      throw new ConnectionError("网络失败")
+    }
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const url = "https://paired.example/tenant"
+  await assert.rejects(service.save({ ...input, url: `${url}/auth/connect/pair-code` }), /网络失败/)
+  assert.equal(service.pairingTokens.size, 1)
+  await service.save({ ...input, url, password: "remote secret" })
+  assert.equal(service.pairingTokens.size, 0)
+  assert.equal(f.storage.value[0].password, "remote secret")
+})
+
+test("a normal reconnect does not clear the URL's pairing retry token", async () => {
+  const f = fixture()
+  const base = f.open
+  const open = async (config, credentials, signal) => {
+    if (config.pairing) {
+      config.pairing.token = "paired token"
+      throw new ConnectionError("网络失败")
+    }
+    return base(config, credentials, signal)
+  }
+  const service = f.start(open)
+  const url = "https://paired.example/tenant"
+  await service.save({ ...input, url })
+  const decrypt = f.key.decryptStringAsync
+  f.key.decryptStringAsync = async (bytes) => ({ ...await decrypt(bytes), shouldReEncrypt: true })
+  await assert.rejects(service.save({ ...input, id: url, url: `${url}/auth/connect/pair-code` }), /网络失败/)
+  assert.equal(service.pairingTokens.size, 1)
+  await service.reconnect(url)
+  assert.equal(service.pairingTokens.size, 1)
+})
+
 test("a locked keyring keeps the ciphertext and blocks saving a new passphrase", async () => {
   const f = fixture()
   const first = f.start()

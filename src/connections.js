@@ -212,12 +212,16 @@ export class Connections {
     signal.throwIfAborted()
     // Probe before touching a listener: a failed keychain or write must leave
     // the endpoint the host is already using unchanged.
-    if (config.pairing) config.pairing.token ??= this.pairingTokens.get(config.pairing.code)
+    if (config.pairing && this.pairingTokens.get(id)?.code === config.pairing.code) {
+      config.pairing.token ??= this.pairingTokens.get(id).token
+    }
     let probe
     try {
       probe = await this.open(config, credentials, signal)
     } finally {
-      if (config.pairing?.token) this.pairingTokens.set(config.pairing.code, config.pairing.token)
+      if (!this.lifetime.signal.aborted && config.pairing?.token) {
+        this.pairingTokens.set(id, { code: config.pairing.code, token: config.pairing.token })
+      }
     }
     let listener, created = false, reuse = false
     const discard = () => {
@@ -255,8 +259,8 @@ export class Connections {
           ...(ciphertext && { ciphertext }),
           ...(finalPassword && { password: finalPassword }),
         }, replace)
+        if (input || replace) this.pairingTokens.delete(id)
       }
-      if (config.pairing) this.pairingTokens.delete(config.pairing.code)
     } catch (error) {
       discard()
       throw error

@@ -275,12 +275,16 @@ class Connections {
     }
     const credentials = { passphrase: passphrase ?? cached ?? "", password };
     signal.throwIfAborted();
-    if (config.pairing) config.pairing.token ??= this.pairingTokens.get(config.pairing.code);
+    if (config.pairing && this.pairingTokens.get(id2)?.code === config.pairing.code) {
+      config.pairing.token ??= this.pairingTokens.get(id2).token;
+    }
     let probe2;
     try {
       probe2 = await this.open(config, credentials, signal);
     } finally {
-      if (config.pairing?.token) this.pairingTokens.set(config.pairing.code, config.pairing.token);
+      if (!this.lifetime.signal.aborted && config.pairing?.token) {
+        this.pairingTokens.set(id2, { code: config.pairing.code, token: config.pairing.token });
+      }
     }
     let listener, created = false, reuse = false;
     const discard = () => {
@@ -314,8 +318,8 @@ class Connections {
           ...ciphertext && { ciphertext },
           ...finalPassword && { password: finalPassword }
         }, replace);
+        if (input || replace) this.pairingTokens.delete(id2);
       }
-      if (config.pairing) this.pairingTokens.delete(config.pairing.code);
     } catch (error) {
       discard();
       throw error;
