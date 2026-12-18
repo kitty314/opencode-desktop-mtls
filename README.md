@@ -1,6 +1,11 @@
 # OpenCode Desktop mTLS
 
-用 `.p12` / `.pfx` 客户端证书连接受 mTLS 保护的远程 OpenCode Server。面向 **OpenCode Desktop V2（v2.5.1 GUI 插件 API）**；会话、流式输出、终端和健康检查仍由 Desktop 提供。
+用 `.p12` / `.pfx` 客户端证书连接受 mTLS 保护的远程 OpenCode Server。会话、流式输出、终端和健康检查仍由 Desktop 提供。
+
+> [!IMPORTANT]
+> **插件 `0.1.x` 最高支持 OpenCode Desktop `v2.5.1`。** 请同时保留 `v2.5.1` 的本地后台服务，以便加载插件。此版本上限不适用于远端 OpenCode Server。
+>
+> 从 [OpenCode `v2.6.0`](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) 起，Desktop 改用 Rune 和 Psychoscript，不再加载旧版 Electron GUI 插件。新版桌面端适配计划在插件 `0.2.x` 中提供。
 
 ## 加载与使用
 
